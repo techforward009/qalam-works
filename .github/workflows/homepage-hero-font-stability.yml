@@ -1,0 +1,46 @@
+name: Homepage Urdu Font Stability (No Production)
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - "app/components/Header.tsx"
+      - "app/components/Hero.tsx"
+      - "app/layout.tsx"
+      - "app/page.tsx"
+      - "tests/e2e/homepageHeroFontStability.spec.ts"
+      - "tests/e2e/cdnRequestReduction.spec.ts"
+      - "playwright.config.ts"
+      - "package.json"
+      - "package-lock.json"
+      - ".github/workflows/homepage-hero-font-stability.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  homepage-urdu-font-stability:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      CI: "true"
+      NEXT_TELEMETRY_DISABLED: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install locked dependencies
+        run: npm ci
+      - name: Install Chromium and browser dependencies
+        run: npx playwright install --with-deps chromium
+      - name: Run hero and language-switch stability checks
+        run: >
+          npx playwright test
+          tests/e2e/homepageHeroFontStability.spec.ts
+          tests/e2e/cdnRequestReduction.spec.ts
+          --project=desktop-chrome
+          --workers=1
+          --reporter=line
