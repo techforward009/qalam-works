@@ -80,6 +80,16 @@ export default function RootLayout({
 }>) {
   return (
     <html lang="ur" dir="rtl" suppressHydrationWarning>
+      <head>
+        {/* The site-wide language switch uses Mehr Nastaliq; preload it before the header paints. */}
+        <link
+          rel="preload"
+          href="/fonts/MehrNastaliqWeb.woff2"
+          as="font"
+          type="font/woff2"
+          crossOrigin="anonymous"
+        />
+      </head>
       <body className={`${inter.variable} ${naskh.variable} ${amiri.variable} ${vazirmatn.variable} antialiased min-h-screen flex flex-col`}>
         <LanguageProvider>
           <ThemeProvider
