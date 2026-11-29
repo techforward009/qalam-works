@@ -15,7 +15,7 @@ export default function Hero(){
   <div style={{backgroundColor:'#102b40',backgroundImage:'linear-gradient(112deg,#102b40 5%,#12505b 70%,#0c766c 100%)'}} className="site-container grid items-center gap-8 rounded-[28px] px-6 py-12 text-white shadow-lg md:grid-cols-[1.3fr_.9fr] md:gap-12 md:px-12 md:py-16">
    <div>
     <span className="qalam-home-eyebrow inline-flex items-center justify-center rounded-full bg-[#d5fbef] px-4 py-2 text-xs font-normal text-[#04584b]">{ur?"اردو استعمال کرنے والے ہر شخص کے لیے":"MADE FOR EVERYONE WHO USES URDU"}</span>
-    <h1 className={`my-6 max-w-2xl font-bold ${ur?"font-nastaliq text-4xl leading-[2] md:text-5xl":"text-4xl leading-tight tracking-tight md:text-6xl"}`}>{ur?"لکھنے سے اشاعت تک، سب ایک جگہ":"From writing to publishing, all in one place."}</h1>
+    <h1 className={`qalam-home-hero-title max-w-2xl font-bold ${ur?"mt-10 mb-3 font-nastaliq text-4xl leading-[2] md:text-5xl":"my-6 text-4xl leading-tight tracking-tight md:text-6xl"}`}>{ur?"لکھنے سے اشاعت تک، سب ایک جگہ":"From writing to publishing, all in one place."}</h1>
     <p className={`max-w-2xl text-[#d8eaf0] ${ur?"font-nastaliq text-lg leading-[2.7]":"text-base leading-8 md:text-lg"}`}>
      {ur?"کہانی ہو یا نظم، تعلیمی کام ہو یا کاروباری دستاویز — اردو میں لکھیں، متن سنواریں اور اشاعت کے لیے تیار کریں۔":"Stories and poetry, class assignments and business documents — write in Urdu, refine your words and prepare your work for publication."}
     </p>
