@@ -10,6 +10,7 @@ import {
   runAroundExclusionPx,
   type RunAroundBox,
 } from "../utils/runAroundFlow";
+import type { RunAroundCompositionSettings } from "../utils/runAround";
 
 export { applyStoryRunAround, runAroundBrowserProgram } from "../utils/runAroundFlow";
 export { planRunAroundWidgets };
@@ -37,17 +38,28 @@ interface PlannedWidget {
 }
 
 const framesOf = new WeakMap<EditorView, RunAroundBox[]>();
+const compositionOf = new WeakMap<EditorView, RunAroundCompositionSettings>();
 
-export function runAroundFrameKey(frames: readonly RunAroundBox[]): string {
-  return frames.map(frame => [
+export function runAroundFrameKey(frames: readonly RunAroundBox[], composition?: RunAroundCompositionSettings | null): string {
+  const frameKey = frames.map(frame => [
     frame.page, frame.kind, frame.textShape ?? "", frame.roundnessMm ?? "", frame.angle1Deg ?? "",
-    frame.xMm, frame.yMm, frame.wMm, frame.hMm, frame.runAround ? 1 : 0, frame.runAroundSide ?? "",
+    frame.xMm, frame.yMm, frame.wMm, frame.hMm, frame.runAround ? 1 : 0, frame.runAroundSide ?? "", frame.ignoreTextWrap ? 1 : 0,
     frame.runAroundLeftMm ?? "", frame.runAroundRightMm ?? "", frame.runAroundTopMm ?? "", frame.runAroundBottomMm ?? "",
   ].join(",")).join(";");
+  const compKey = `${composition?.skipByLeading ? 1 : 0},${composition?.textWrapOnlyAffectsTextBeneath ? 1 : 0}`;
+  return `${frameKey}#${compKey}`;
 }
 
-export function setRunAroundFrames(view: EditorView, frames: readonly RunAroundBox[]): void {
+export function setRunAroundFrames(
+  view: EditorView,
+  frames: readonly RunAroundBox[],
+  composition?: RunAroundCompositionSettings | null,
+): void {
   framesOf.set(view, frames.map(frame => ({ ...frame })));
+  compositionOf.set(view, {
+    skipByLeading: composition?.skipByLeading === true,
+    textWrapOnlyAffectsTextBeneath: composition?.textWrapOnlyAffectsTextBeneath === true,
+  });
 }
 
 function insideTable(doc: PMNode, pos: number): boolean {
@@ -212,7 +224,8 @@ class RunAroundView {
     const state = runAroundKey.getState(view.state);
     const geometry = getQalamPaginationState({ state: view.state })?.geometry;
     const frames = framesOf.get(view) ?? [];
-    const burstKey = `${this.docEpoch}:${this.fontEpoch}:${runAroundFrameKey(frames)}:${geometry?.enabled ? geometry.pageWidthPx : 0}`;
+    const composition = compositionOf.get(view);
+    const burstKey = `${this.docEpoch}:${this.fontEpoch}:${runAroundFrameKey(frames, composition)}:${geometry?.enabled ? geometry.pageWidthPx : 0}`;
     if (burstKey !== this.burstKey) {
       this.burstKey = burstKey;
       this.burst = 0;
@@ -375,7 +388,12 @@ class RunAroundView {
             };
           })
         : pagelessImageFloats;
-      const flow = { pages, align: alignName, segments: [] as Array<{ from: number; to: number; width: number; wordSpacing: number; edge: "left" | "right" }> };
+      const flow = {
+        pages,
+        align: alignName,
+        skipByLeading: composition?.skipByLeading === true,
+        segments: [] as Array<{ from: number; to: number; width: number; wordSpacing: number; edge: "left" | "right" }>,
+      };
       const planned = planRunAroundWidgets(glyphs, overlapTop, lineHeight, (firstLine, lineTop, lineBottom) => {
         let left = contentLeft;
         let right = contentRight;

@@ -1829,7 +1829,7 @@ export default function DocumentStudioEditor({ fillWindow = false }: { fillWindo
     browserPrintPending.current = true;
     const finished = () => { browserPrintPending.current = false; };
     window.addEventListener("afterprint", finished, { once: true });
-    try { await printDocumentStudioAsync(framesRef.current); }
+    try { await printDocumentStudioAsync(framesRef.current, documentSettings.runAround); }
     catch (error) {
       window.removeEventListener("afterprint", finished);
       browserPrintPending.current = false;
@@ -2377,7 +2377,7 @@ export default function DocumentStudioEditor({ fillWindow = false }: { fillWindo
       downloadPdf: () => {
         void handleDownloadPdf();
       },
-      print: () => { void printDocumentStudioAsync(framesRef.current).catch(error => setPdfError(error instanceof Error ? error.message : GENERIC_PDF_EXPORT_ERROR)); },
+      print: () => { void printDocumentStudioAsync(framesRef.current, documentSettings.runAround).catch(error => setPdfError(error instanceof Error ? error.message : GENERIC_PDF_EXPORT_ERROR)); },
       openPageSetup: () => setPageSetupOpen(true),
       find: () => setFindOpen(true),
       toggleOutline: () => setLeftPanel((p) => toggleLeftPanel(p, "outline")),
@@ -2799,12 +2799,16 @@ export default function DocumentStudioEditor({ fillWindow = false }: { fillWindo
       {runAroundFrame ? (
         <StudioRunAroundDialog
           frame={runAroundFrame}
+          composition={documentSettings.runAround}
           onClose={() => setRunAroundFrame(null)}
           onApply={(patch) => {
             const current = framesRef.current.find((frame) => frame.id === runAroundFrame.id);
             const updated = current && !current.locked && applyObjectGeometry(current, patch);
             if (updated) changeFrames(framesRef.current.map((frame) => (frame.id === updated.id ? updated : frame)));
             setRunAroundFrame(null);
+          }}
+          onApplyComposition={(next) => {
+            setDocumentSettings((current) => ({ ...current, runAround: next }));
           }}
         />
       ) : null}

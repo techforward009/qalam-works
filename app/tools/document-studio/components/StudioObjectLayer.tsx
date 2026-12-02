@@ -11,6 +11,8 @@ import {hardBreakLineTop} from "../utils/hardBreakLineGrid";
 import { renderedLineBoxTop } from "../utils/textLineBoxes";
 import { firstLineRunAt } from "../extensions/FirstLineLayout";
 import { StudioTextFrame, type StudioFrameHistoryBridge } from "./StudioTextFrame";
+import { wrappingFramesForTarget, type RunAroundCompositionSettings } from "../utils/runAround";
+import { runAroundFrameExclusionsPx, type RunAroundRect } from "../utils/runAroundFlow";
 import { defaultDocumentSettings, type DocumentStudioSettings } from "../utils/documentSettings";
 import { singleLineLeadingPt, singleLineOuterHeightMm, singleLineOuterHeightPx } from "../utils/singleLineFrame";
 import type { KeyboardLayout } from "../utils/inpageKeyboard";
@@ -75,6 +77,8 @@ export type StudioFrame = {
   runAround?: boolean;
   /** Wrap direction (InDesign "Wrap To"). Absent means both sides. */
   runAroundSide?: "both" | "left" | "right" | "largest" | "jump";
+  /** Text-frame opt-out: ignore all wrapping objects when true. */
+  ignoreTextWrap?: boolean;
   /** Clearance outside the box when runAround is on. Absent uses 2.5 / 2.5 / 1.5 / 1.5 mm. */
   runAroundLeftMm?: number;
   runAroundRightMm?: number;
@@ -387,6 +391,7 @@ export function StudioObjectLayer({
   projection: projectionProp,
   keyboardLayout,
   pictureBoxDefaults,
+  runAroundComposition,
 }: {
   editor: Editor | null;
   tool: StudioToolId;
@@ -396,6 +401,7 @@ export function StudioObjectLayer({
   projection?:PageProjection;
   keyboardLayout?: KeyboardLayout | null;
   pictureBoxDefaults?: PictureToolDefaults;
+  runAroundComposition?: RunAroundCompositionSettings;
   onFramesChange: (frames: StudioFrame[], source?: "gesture") => void;
   onToolAction: (tool: StudioToolId) => void;
   onSelectedChange?: (selectedIds: string[]) => void;
@@ -1004,7 +1010,7 @@ export function StudioObjectLayer({
               (event.currentTarget.closest("[data-studio-objects]") as HTMLElement | null)?.setPointerCapture(event.pointerId);
             }}
           >
-            <FrameShape frame={frame} width={width} height={height} active={active} editable={tool === "text"} keyboardLayout={keyboardLayout} historyBridge={frameHistoryBridge} onTextFocus={() => setSelected([])} onText={(next, edit) => { const current = framesRef.current.find((item) => item.id === frame.id); updateFrame(frame.id, current ? paragraphTextPatch(current, next, edit) : { text: next }); }} onRestore={(snap) => updateFrame(frame.id, snap)} onStyle={(patch) => updateFrame(frame.id, frame.singleLine && patch.typography ? { ...patch, hMm: singleLineOuterHeightMm(patch.typography) } : patch)} />
+            <FrameShape frame={frame} width={width} height={height} active={active} editable={tool === "text"} keyboardLayout={keyboardLayout} historyBridge={frameHistoryBridge} wrapExclusions={frame.kind === "text" ? runAroundFrameExclusionsPx(frame, wrappingFramesForTarget(frames, frame.id, runAroundComposition)) : undefined} skipByLeading={runAroundComposition?.skipByLeading === true} onTextFocus={() => setSelected([])} onText={(next, edit) => { const current = framesRef.current.find((item) => item.id === frame.id); updateFrame(frame.id, current ? paragraphTextPatch(current, next, edit) : { text: next }); }} onRestore={(snap) => updateFrame(frame.id, snap)} onStyle={(patch) => updateFrame(frame.id, frame.singleLine && patch.typography ? { ...patch, hMm: singleLineOuterHeightMm(patch.typography) } : patch)} />
             {isPictureBox(frame.kind) && !frame.imageSrc ? (
               <svg
                 data-studio-picture-hit={frame.kind}
@@ -1147,6 +1153,8 @@ function FrameShape({
   onStyle,
   keyboardLayout,
   historyBridge,
+  wrapExclusions,
+  skipByLeading,
 }: {
   frame: StudioFrame;
   active: boolean;
@@ -1159,9 +1167,11 @@ function FrameShape({
   onStyle: (patch: Partial<Pick<StudioFrame, "typography" | "textColor">> & { textAlign?: StudioTextAlign | null; paragraphAligns?: ParagraphAlign[] | null }) => void;
   keyboardLayout?: KeyboardLayout | null;
   historyBridge?: StudioFrameHistoryBridge;
+  wrapExclusions?: readonly RunAroundRect[];
+  skipByLeading?: boolean;
 }) {
   if (frame.kind === "text") {
-    return <StudioTextFrame frameId={frame.id} historyBridge={historyBridge} text={frame.text} singleLine={frame.singleLine} paragraphAligns={frame.paragraphAligns} typography={frame.typography} textColor={frame.textColor} textAlign={frame.textAlign} keyboardLayout={keyboardLayout} editable={editable} onFocus={onTextFocus} onText={onText} onRestore={onRestore} onStyle={onStyle} />;
+    return <StudioTextFrame frameId={frame.id} historyBridge={historyBridge} text={frame.text} singleLine={frame.singleLine} paragraphAligns={frame.paragraphAligns} typography={frame.typography} textColor={frame.textColor} textAlign={frame.textAlign} keyboardLayout={keyboardLayout} editable={editable} wrapExclusions={wrapExclusions} skipByLeading={skipByLeading} onFocus={onTextFocus} onText={onText} onRestore={onRestore} onStyle={onStyle} />;
   }
   // Pixel-space geometry: the 1px stroke is centred on half-pixel edges.
   const hasExplicitNonePattern = frame.borderPattern === "none";

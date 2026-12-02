@@ -23,6 +23,8 @@ import {
 import { resolvePageLayout, resolvePhysicalMargins } from "../../tools/document-studio/utils/pageLayout";
 import { verifyPdfUrduEmbedding } from "../../tools/document-studio/utils/pdfEmbeddedFonts";
 import { paginatePdfInk } from "../../tools/document-studio/utils/pdfInkPagination";
+import { runAroundBrowserProgram, runAroundFrameExclusionsPx, type RunAroundRect } from "../../tools/document-studio/utils/runAroundFlow";
+import { wrappingFramesForTarget } from "../../tools/document-studio/utils/runAround";
 import { preflightPdfSource } from "../../tools/document-studio/utils/pdfSourcePreflight";
 import { restorePdfTextRuns } from "../../tools/document-studio/utils/normalizePdfDocument";
 import { clientIp, closePdfBrowser, pdfExportLimiter, type PdfExportDenied } from "./pdfExportLimiter";
@@ -184,13 +186,14 @@ export async function POST(request: NextRequest) {
       const html = source ? Array.from(source.children).map(node => node.outerHTML) : [];
       source?.remove(); return html;
     }) : [];
+    const skipByLeading = settings.runAround?.skipByLeading === true;
     const inkPagination = await paginatePdfInk(
       page,
       layout.contentWidthMm,
       layout.heightMm - layout.margins.topMm - layout.margins.bottomMm,
       physical.leftMm,
       physical.rightMm,
-      { frames, topMarginMm: layout.margins.topMm, direction: dir },
+      { frames, topMarginMm: layout.margins.topMm, direction: dir, skipByLeading },
     );
     if (frames.length) {
       const pageCount = Math.max(inkPagination.pages, ...frames.map(f => f.page));
@@ -207,6 +210,41 @@ export async function POST(request: NextRequest) {
           physical.append(layer); document.body.append(physical);
         }
       }, { markup: guardedFrameHtml, frames, width: layout.widthMm, height: layout.heightMm, left: physical.leftMm, top: layout.margins.topMm, contentWidth: layout.contentWidthMm, contentHeight: layout.heightMm - layout.margins.topMm - layout.margins.bottomMm, pageCount });
+      const textFrameWraps: Array<{ id: string; exclusions: RunAroundRect[] }> = [];
+      for (const frame of frames) {
+        if (frame.kind !== "text" || frame.singleLine || !frame.text.trim()) continue;
+        const exclusions = runAroundFrameExclusionsPx(
+          frame,
+          wrappingFramesForTarget(frames, frame.id, settings.runAround),
+        );
+        if (exclusions.length) textFrameWraps.push({ id: frame.id, exclusions });
+      }
+      if (textFrameWraps.length) {
+        const program = runAroundBrowserProgram();
+        await page.evaluate(
+          new Function(
+            "wraps",
+            "skipByLeading",
+            `${program}\nfor (const item of wraps) {
+              const el = document.querySelector('[data-print-frame="text"][data-print-frame-id="' + CSS.escape(item.id) + '"]');
+              if (!el) continue;
+              if (!el.querySelector("p")) {
+                const raw = el.textContent ?? "";
+                el.textContent = "";
+                for (const line of raw.split("\\n")) {
+                  const p = document.createElement("p");
+                  p.style.cssText = "margin:0;padding:0;white-space:pre-wrap;overflow-wrap:break-word;unicode-bidi:plaintext;";
+                  p.textContent = line;
+                  el.appendChild(p);
+                }
+              }
+              applyStoryRunAround(el, item.exclusions, el.getAttribute("dir") === "ltr" ? "ltr" : "rtl", { skipByLeading, allowInsideFrame: true });
+            }`,
+          ) as (wraps: Array<{ id: string; exclusions: RunAroundRect[] }>, skipByLeading: boolean) => void,
+          textFrameWraps,
+          skipByLeading,
+        );
+      }
       inkPagination.pages = pageCount;
     }
     const templateFonts = resolved.fonts.faces.filter(face => ["Inter", "Mehr Nastaliq Web", "Noto Nastaliq Urdu"].includes(face.familyName));

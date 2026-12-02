@@ -1,6 +1,7 @@
 import { filterPrintableFrames, validatePrintFrames, printFramePageMarkup } from "./printableFrames";
 import { applyStoryRunAround } from "../extensions/RunAroundLayout";
-import { runAroundContentExclusionPx } from "./runAroundFlow";
+import { runAroundContentExclusionPx, runAroundFrameExclusionsPx } from "./runAroundFlow";
+import { wrappingFramesForTarget, type RunAroundCompositionSettings } from "./runAround";
 import type { StudioFrame } from "../components/StudioObjectLayer";
 /**
  * Single Pages / Facing Pages / Pageless are VIEW preferences only.
@@ -166,8 +167,8 @@ export function zoomFromMenuAction(id: string): DocumentZoom | null {
   return parseStoredZoom(id.slice("view.zoom.".length));
 }
 
-export function printDocumentStudio(frames: StudioFrame[] = []): void {
-  void printDocumentStudioAsync(frames);
+export function printDocumentStudio(frames: StudioFrame[] = [], composition?: RunAroundCompositionSettings): void {
+  void printDocumentStudioAsync(frames, composition);
 }
 
 export async function waitForPrintFonts(portal: HTMLElement | null): Promise<boolean> {
@@ -213,7 +214,10 @@ export async function waitForPrintFonts(portal: HTMLElement | null): Promise<boo
   return jameelReady;
 }
 
-export async function printDocumentStudioAsync(frames: StudioFrame[] = []): Promise<void> {
+export async function printDocumentStudioAsync(
+  frames: StudioFrame[] = [],
+  composition?: RunAroundCompositionSettings,
+): Promise<void> {
   if (typeof window === "undefined") return;
   const portal = mountDocumentPrintPortal(frames);
   if (!portal) {
@@ -221,6 +225,8 @@ export async function printDocumentStudioAsync(frames: StudioFrame[] = []): Prom
     return;
   }
   await waitForPrintFonts(portal);
+  const skipByLeading = composition?.skipByLeading === true;
+  const printableFrames = filterPrintableFrames(frames);
   const page = portal.querySelector<HTMLElement>("[data-studio-print-page]");
   if (page) {
     const heightMm = Number(portal.getAttribute("data-print-page-height-mm") || 297);
@@ -230,12 +236,37 @@ export async function printDocumentStudioAsync(frames: StudioFrame[] = []): Prom
     // The clone is one continuous story. Each printed sheet then adds top and
     // bottom padding, so page 2 starts after the content height, not a full sheet.
     const contentHeightPx = Math.max(1, heightMm * (96 / 25.4) - topPx - bottomPx);
-    const printableFrames = filterPrintableFrames(frames);
-    const exclusions = printableFrames.flatMap(frame => {
+    const exclusions = wrappingFramesForTarget(printableFrames, null, composition).flatMap(frame => {
       const box = runAroundContentExclusionPx(frame, contentHeightPx, topPx, 0);
       return box ? [box] : [];
     });
-    if (exclusions.length) applyStoryRunAround(page, exclusions, page.getAttribute("dir") === "ltr" ? "ltr" : "rtl", { contentHeightPx });
+    if (exclusions.length) {
+      applyStoryRunAround(page, exclusions, page.getAttribute("dir") === "ltr" ? "ltr" : "rtl", { contentHeightPx, skipByLeading });
+    }
+  }
+  for (const frame of printableFrames) {
+    if (frame.kind !== "text" || frame.singleLine || !frame.text.trim()) continue;
+    const frameExclusions = runAroundFrameExclusionsPx(
+      frame,
+      wrappingFramesForTarget(printableFrames, frame.id, composition),
+    );
+    if (!frameExclusions.length) continue;
+    const frameEl = portal.querySelector<HTMLElement>(`[data-print-frame="text"][data-print-frame-id="${CSS.escape(frame.id)}"]`);
+    if (!frameEl) continue;
+    if (!frameEl.querySelector("p")) {
+      const raw = frameEl.textContent ?? "";
+      frameEl.textContent = "";
+      for (const line of raw.split("\n")) {
+        const p = document.createElement("p");
+        p.style.cssText = "margin:0;padding:0;white-space:pre-wrap;overflow-wrap:break-word;unicode-bidi:plaintext;";
+        p.textContent = line;
+        frameEl.appendChild(p);
+      }
+    }
+    applyStoryRunAround(frameEl, frameExclusions, frameEl.getAttribute("dir") === "ltr" ? "ltr" : "rtl", {
+      skipByLeading,
+      allowInsideFrame: true,
+    });
   }
   const cleanup = () => unmountDocumentPrintPortal();
   window.addEventListener("afterprint", cleanup, { once: true });

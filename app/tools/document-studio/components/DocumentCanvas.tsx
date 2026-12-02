@@ -691,7 +691,7 @@ export default function DocumentCanvas({
                           }`}
                           style={typeVars}
                         />
-                        <StudioObjectLayer zoom={zoomFactor} projection={projection}
+                        <StudioObjectLayer zoom={zoomFactor} projection={projection} runAroundComposition={documentSettings.runAround}
                           layerRef={objectLayerRef}
                           onGestureBegin={onObjectGestureBegin}
                           onGestureEnd={onObjectGestureEnd}
@@ -747,7 +747,7 @@ export default function DocumentCanvas({
       {isPages ? <div data-studio-vscroll="true" className="studio-no-print absolute right-0 top-0" style={{ width: INPAGE_VSCROLL_PX, bottom: INPAGE_HSCROLL_PX }}>
         <ClassicScrollbar vertical viewport={scrollBox.ch} extent={scrollBox.sh} offset={scrollBox.top} onScroll={(value) => { if (scrollerRef.current) scrollerRef.current.scrollTop = value; }} />
       </div> : null}
-      <StudioFacingLayout editor={editor} geometry={projection??null} zoom={zoomFactor}/><StudioLineLayout editor={editor} /><StudioRunAround editor={editor} frames={frames} />
+      <StudioFacingLayout editor={editor} geometry={projection??null} zoom={zoomFactor}/><StudioLineLayout editor={editor} /><StudioRunAround editor={editor} frames={frames} composition={documentSettings.runAround} />
       <StudioTextSelection editor={editor} zoom={zoomFactor} revision={viewMode} />
       <StudioTextEffects editor={editor} zoom={zoomFactor} revision={viewMode} />
       <style jsx global>{`
