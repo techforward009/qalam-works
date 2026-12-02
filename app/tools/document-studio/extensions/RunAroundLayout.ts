@@ -84,7 +84,9 @@ function widgetElement(widget: PlannedWidget): HTMLElement {
   if (widget.kind === "skip") {
     span.setAttribute("data-run-around-skip", "true");
     span.setAttribute("data-run-around-at", String(widget.pos));
-    span.style.cssText = `display:block;clear:both;width:100%;height:${widget.size}px;margin:0;padding:0;border:0;pointer-events:none;`;
+    // Never use `clear: both`: QalamPagination models page sheets with `float: left`
+    // breakers in the same BFC, so `clear: both` teleports a Page-1 skip onto Page 2.
+    span.style.cssText = `display:block;clear:none;width:100%;height:${widget.size}px;margin:0;padding:0;border:0;pointer-events:none;`;
     return span;
   }
   if (widget.kind === "space") {

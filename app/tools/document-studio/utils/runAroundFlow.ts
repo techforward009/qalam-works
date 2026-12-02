@@ -867,9 +867,18 @@ function runAroundEngineFactory() {
         const rawHeight = Math.max(lineHeight, bottom - y);
         // Skip by Leading: snap the vertical jump beneath an obstacle to an exact
         // integer multiple of the resolved line pitch so baselines stay on grid.
-        const height = flow?.skipByLeading
+        let height = flow?.skipByLeading
           ? Math.max(lineHeight, Math.ceil((rawHeight - 1e-6) / lineHeight) * lineHeight)
           : rawHeight;
+        // Clamp a skip spacer that reaches the current page's content bottom so it
+        // finishes the current page cleanly without pushing Page N+1 text downward.
+        if (flow?.pages && flow.pages.stride > 0) {
+          const page = Math.max(0, Math.floor(Math.max(0, y) / flow.pages.stride));
+          const pageBottom = page * flow.pages.stride + flow.pages.contentBottom;
+          if (y < pageBottom - 0.5 && y + height > pageBottom + 0.5) {
+            height = Math.max(lineHeight, pageBottom - y);
+          }
+        }
         widgets.push({ pos: glyphs[index].pos, kind: "skip", size: height, side: -2 });
         if (!(height > 0.5) || !(y + height < lowest - 0.5)) break;
         y += height;
@@ -994,7 +1003,9 @@ function runAroundEngineFactory() {
       widget.kind === "gap" && widget.side === -3 ? "tail" : widget.kind,
     );
     if (widget.kind === "skip") {
-      span.style.cssText = `display:block;clear:both;width:100%;height:${widget.size}px;margin:0;padding:0;border:0;`;
+      // Match RunAroundLayout: avoid `clear: both` so skip spacers never clear
+      // unrelated pagination or image floats.
+      span.style.cssText = `display:block;clear:none;width:100%;height:${widget.size}px;margin:0;padding:0;border:0;`;
       return span;
     }
     if (widget.kind === "space") {
