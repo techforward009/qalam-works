@@ -29,7 +29,6 @@ describe("print and PDF run-around script", () => {
       expect(root.querySelectorAll("[data-print-run-around='gap']").length).toBeGreaterThan(0);
       expect(root.querySelector("[data-run-around-gap]")).toBeNull();
       expect(applyStoryRunAround(root, [{ left: 140, right: 220, top: 0, bottom: 40 }], "ltr")).toBeGreaterThan(0);
-
       // Justified paragraph: spaces on both sides of the exclusion (even after the
       // first gap widget) get segment spans, and re-running preserves text & spaces.
       const justifiedRoot = document.createElement("div");
@@ -113,7 +112,7 @@ describe("print and PDF run-around script", () => {
         pagedRoot.remove();
       }
 
-      // C1: packed-fallback tail spacers carry data-print-run-around="tail" and clean up cleanly across re-runs.
+      // C1: short lanes remain anchored beside the object without a packed-fallback tail spacer.
       const tailRoot = document.createElement("div");
       const tailText = "a b c d e f g h i j k l m n o p q r s t";
       tailRoot.innerHTML = `<p style="text-align:justify" data-text-align="justify">${tailText}</p>`;
@@ -122,10 +121,12 @@ describe("print and PDF run-around script", () => {
       const tailBlock = tailRoot.querySelector("p")!;
       tailBlock.getBoundingClientRect = () => box as DOMRect;
       try {
-        // Exclusions creating narrow 25px side columns where minWords=2 rejects fit and forces packed fallback + tail gap.
+        // Exclusions create narrow 25px side columns. Each short run is kept
+        // packed at its edge rather than discarded and replaced by a tail spacer.
         const count = applyStoryRunAround(tailRoot, [{ left: 25, right: 395, top: 0, bottom: 40 }], "rtl");
         expect(count).toBeGreaterThan(0);
-        expect(tailRoot.querySelectorAll("[data-print-run-around='tail']").length).toBeGreaterThan(0);
+        expect(tailRoot.querySelectorAll("[data-print-run-around='gap']").length).toBeGreaterThan(0);
+        expect(tailRoot.querySelectorAll("[data-print-run-around='tail']").length).toBe(0);
         expect(tailBlock.textContent).toBe(tailText);
         // Re-running with zero exclusions strips tail spacers completely.
         expect(applyStoryRunAround(tailRoot, [], "rtl")).toBe(0);

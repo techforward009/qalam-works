@@ -1,4 +1,4 @@
-import { resolvedRunAroundClearance } from "./runAround";
+import { resolvedRunAroundClearance, resolvedRunAroundSide, type RunAroundSideMode } from "./runAround";
 
 const PX_PER_MM = 96 / 25.4;
 
@@ -10,6 +10,8 @@ export interface RunAroundRect {
   /** Optional curved exclusion contour; units follow the bounds. */
   shape?: "ellipse" | "round-rect";
   radius?: number;
+  /** Which side(s) of the object text may use. Absent means both. */
+  wrapSide?: RunAroundSideMode;
   /** Original contour bounds retained when the usable text area clips the box. */
   contourTop?: number;
   contourBottom?: number;
@@ -65,6 +67,7 @@ export interface RunAroundBox {
   angle1Deg?: number;
   dontPrint?: boolean;
   runAround?: boolean;
+  runAroundSide?: RunAroundSideMode;
   runAroundLeftMm?: number;
   runAroundRightMm?: number;
   runAroundTopMm?: number;
@@ -116,6 +119,7 @@ export function runAroundExclusionMm(frame: RunAroundBox): (RunAroundRect & { pa
     page: frame.page, left, right, top, bottom,
     ...(shape ? { shape } : {}),
     ...(radius !== undefined ? { radius } : {}),
+    ...(resolvedRunAroundSide(frame.runAroundSide) !== "both" ? { wrapSide: resolvedRunAroundSide(frame.runAroundSide) } : {}),
   };
 }
 
@@ -132,6 +136,7 @@ export function runAroundExclusionPx(frame: RunAroundBox, pageStridePx: number):
     bottom: origin + px(mm.bottom),
     ...(mm.shape ? { shape: mm.shape, contourTop: origin + px(mm.top), contourBottom: origin + px(mm.bottom) } : {}),
     ...(mm.radius !== undefined ? { radius: px(mm.radius) } : {}),
+    ...(mm.wrapSide ? { wrapSide: mm.wrapSide } : {}),
   };
 }
 
@@ -164,6 +169,7 @@ export function runAroundContentExclusionPx(
     bottom,
     ...(mm.shape ? { shape: mm.shape, contourTop, contourBottom } : {}),
     ...(mm.radius !== undefined ? { radius: mm.radius * PX_PER_MM } : {}),
+    ...(mm.wrapSide ? { wrapSide: mm.wrapSide } : {}),
   };
 }
 
@@ -188,6 +194,22 @@ function runAroundEngineFactory() {
   const RUN_AROUND_MAX_JUSTIFY_EXTRA_PX = 40;
   // Reserve 2px per justified lane so Nastaliq ink/subpixel rounding cannot wrap a tight lane.
   const RUN_AROUND_JUSTIFY_SAFETY_PX = 2;
+  type RunAroundFit = {
+    minWords: number;
+    maxExtraPerSpace: number;
+    spaceAt: readonly boolean[];
+    allowShortSegments?: boolean;
+  };
+
+  function resolveRunAroundLinePitch(
+    cssLineHeight: number,
+    paintedLineHeight: number,
+    fallbackLineHeight = 16,
+  ): number {
+    if (Number.isFinite(cssLineHeight) && cssLineHeight > 0) return cssLineHeight;
+    if (Number.isFinite(paintedLineHeight) && paintedLineHeight > 0) return paintedLineHeight;
+    return Number.isFinite(fallbackLineHeight) && fallbackLineHeight > 0 ? fallbackLineHeight : 16;
+  }
 
   function verticalOverlap(a: RunAroundRect, b: RunAroundRect): boolean {
     return a.top < b.bottom && b.top < a.bottom;
@@ -329,7 +351,17 @@ function runAroundEngineFactory() {
     }
     const clippedLeft = Math.max(line.left, left);
     const clippedRight = Math.min(line.right, right);
-    return clippedRight > clippedLeft ? [clippedLeft, clippedRight] : null;
+    if (!(clippedRight > clippedLeft)) return null;
+    // Wrap direction: block the unwanted side of the object as well, so the
+    // shared lane splitter simply sees a wider obstacle. Jump Object blocks the band.
+    const mode = exclusion.wrapSide;
+    if (mode === "jump") return [line.left, line.right];
+    if (mode === "left") return [clippedLeft, line.right];
+    if (mode === "right") return [line.left, clippedRight];
+    if (mode === "largest") {
+      return clippedLeft - line.left >= line.right - clippedRight ? [clippedLeft, line.right] : [line.left, clippedRight];
+    }
+    return [clippedLeft, clippedRight];
   }
 
   function splitLineAroundExclusions(line: RunAroundRect, exclusions: readonly RunAroundRect[], minWidth = 0): SplitLine {
@@ -395,13 +427,16 @@ function runAroundEngineFactory() {
     return words;
   }
 
-  function sparseByCounts(fit: { minWords: number; maxExtraPerSpace: number }, words: number, spaces: number, slack: number): boolean {
+  function sparseByCounts(fit: RunAroundFit, words: number, spaces: number, slack: number): boolean {
     if (words < fit.minWords) return true;
+    // A one/two-word lane is still a valid part of a complete visual line.
+    // Keep it packed and let the line-level placement anchor it at the box edge.
+    if (fit.allowShortSegments && words <= 2) return false;
     if (spaces < 1) return slack > 1;
     return words <= 2 && slack / spaces > fit.maxExtraPerSpace;
   }
 
-  function tooSparse(fit: { minWords: number; maxExtraPerSpace: number; spaceAt: readonly boolean[] } | null | undefined, from: number, to: number, capacity: number, used: number): boolean {
+  function tooSparse(fit: RunAroundFit | null | undefined, from: number, to: number, capacity: number, used: number): boolean {
     if (!fit) return false;
     return sparseByCounts(fit, wordCount(fit.spaceAt, from, to), interiorSpaceCount(fit.spaceAt, from, to), Math.max(0, capacity - used));
   }
@@ -426,7 +461,7 @@ function runAroundEngineFactory() {
     segments: readonly RunAroundSegment[],
     start: number,
     direction: "rtl" | "ltr",
-    fit?: { minWords: number; maxExtraPerSpace: number; spaceAt: readonly boolean[] } | null,
+    fit?: RunAroundFit | null,
   ): { pieces: RunAroundPiece[]; next: number } {
     const ordered = direction === "ltr"
       ? [...segments].sort((a, b) => a.left - b.left || a.right - b.right)
@@ -545,7 +580,11 @@ function runAroundEngineFactory() {
             }
 
             const trimmedSlack = Math.max(0, capacity - trimmedUsed);
-            const raw = spaces > 0 ? Math.max(0, trimmedSlack - RUN_AROUND_JUSTIFY_SAFETY_PX) / spaces : trimmedSlack;
+            const raw = fit.allowShortSegments && segWords <= 2
+              ? 0
+              : spaces > 0
+                ? Math.max(0, trimmedSlack - RUN_AROUND_JUSTIFY_SAFETY_PX) / spaces
+                : trimmedSlack;
             if (segWords < safeMaxWords && raw > fit.maxExtraPerSpace + 1e-6) break;
 
             const piece: RunAroundPiece = {
@@ -643,7 +682,7 @@ function runAroundEngineFactory() {
     minWidth = 0,
     start = 0,
     direction: "rtl" | "ltr" = "rtl",
-    fit?: { minWords: number; maxExtraPerSpace: number; spaceAt: readonly boolean[] } | null,
+    fit?: RunAroundFit | null,
   ): RtlLineLayout {
     const split = splitLineAroundExclusions(line, exclusions, minWidth);
     if (split.skip) {
@@ -774,7 +813,7 @@ function runAroundEngineFactory() {
       const trial = layoutLineAroundExclusions(line, widths, exclusions, RUN_AROUND_MIN_SEGMENT_PX, index, direction);
       const lastLine = trial.next >= glyphs.length;
       const fit = justify && !lastLine
-        ? { minWords: 2, maxExtraPerSpace: RUN_AROUND_MAX_JUSTIFY_EXTRA_PX, spaceAt }
+        ? { minWords: 1, maxExtraPerSpace: RUN_AROUND_MAX_JUSTIFY_EXTRA_PX, spaceAt, allowShortSegments: true }
         : null;
       let layout = fit
         ? layoutLineAroundExclusions(line, widths, exclusions, RUN_AROUND_MIN_SEGMENT_PX, index, direction, fit)
@@ -808,7 +847,20 @@ function runAroundEngineFactory() {
       const lock = justifyAll || (align === "justify" && layout.next < glyphs.length);
       const fill = lock && !packedFallback;
       if (fill) {
-        const pieceSpacings = layout.pieces.map(piece => segmentJustify(widths, spaceAt, piece));
+        const measuredSpacings = layout.pieces.map(piece => segmentJustify(widths, spaceAt, piece));
+        // A line split by an object is still one typographic line. Derive its
+        // shared word-space from complete lanes (3+ words), not a narrow
+        // one/two-word sliver that would otherwise force excessive expansion.
+        const completeLaneSpacings = measuredSpacings.filter((spacing, index) =>
+          spacing.spaces > 0 && wordCount(spaceAt, layout.pieces[index].from, layout.pieces[index].to) > 2,
+        );
+        const commonWordSpacing = completeLaneSpacings.length
+          ? Math.min(...completeLaneSpacings.map(spacing => spacing.wordSpacing))
+          : 0;
+        const pieceSpacings = measuredSpacings.map(spacing => ({
+          ...spacing,
+          wordSpacing: spacing.spaces > 0 ? Math.min(spacing.wordSpacing, commonWordSpacing) : 0,
+        }));
         for (let i = 0; i < layout.pieces.length - 1; i++) {
           const a = layout.pieces[i];
           const b = layout.pieces[i + 1];
@@ -859,7 +911,7 @@ function runAroundEngineFactory() {
           }
         }
       }
-      if (layout.leadingGap > 0.5) widgets.push({ pos: glyphs[layout.pieces[0].from].pos, kind: "gap", size: layout.leadingGap, side: -1 });
+      if (layout.leadingGap > 0.5) widgets.push({ pos: glyphs[layout.pieces[0].from].pos, kind: "gap", size: layout.leadingGap, side: -1.5 });
       for (const piece of layout.pieces) {
         if (piece.gapAfter > 0.5 && piece.to < glyphs.length) {
           let size = piece.gapAfter;
@@ -905,7 +957,7 @@ function runAroundEngineFactory() {
       span.style.cssText = `display:inline;padding-inline-start:${widget.size}px;line-height:inherit;vertical-align:baseline;`;
       return span;
     }
-    const width = widget.side === -3 || widget.side === -4 ? widget.size : widget.size > 2 ? widget.size - 1 : widget.size;
+    const width = widget.side === -3 || widget.side === -4 || widget.side === -1.5 ? widget.size : widget.size > 2 ? widget.size - 1 : widget.size;
     span.style.cssText = `display:inline-block;width:${width}px;height:0;font-size:0;line-height:0;vertical-align:baseline;unicode-bidi:isolate;direction:ltr;`;
     return span;
   }
@@ -990,8 +1042,9 @@ function runAroundEngineFactory() {
         lastBottomVirtual = Math.max(lastBottomVirtual, blockBottom);
         continue;
       }
-      let lineHeight = parseFloat(style.lineHeight);
-      if (!Number.isFinite(lineHeight) || lineHeight <= 0) lineHeight = parseFloat(style.fontSize) || 16;
+      const cssLineHeight = parseFloat(style.lineHeight);
+      const fallbackLineHeight = parseFloat(style.fontSize) || 16;
+      let lineHeight = resolveRunAroundLinePitch(cssLineHeight, 0, fallbackLineHeight);
       let reachBottom = blockBottom;
       if (contentHeightPx > 0 && lineHeight > 0 && lineHeight < contentHeightPx) {
         const startPage = Math.floor(Math.max(0, blockTop) / contentHeightPx);
@@ -1107,7 +1160,7 @@ function runAroundEngineFactory() {
         }
         probe.remove();
       }
-      if (painted > 0) lineHeight = Math.min(lineHeight, painted);
+      lineHeight = resolveRunAroundLinePitch(cssLineHeight, painted, fallbackLineHeight);
       if (!glyphs.length) {
         lastBottomVirtual = Math.max(lastBottomVirtual, blockBottom);
         continue;
@@ -1205,6 +1258,7 @@ function runAroundEngineFactory() {
 
   return {
     ["RUN_AROUND_MIN_SEGMENT_PX"]: RUN_AROUND_MIN_SEGMENT_PX,
+    ["resolveRunAroundLinePitch"]: resolveRunAroundLinePitch,
     ["verticalOverlap"]: verticalOverlap,
     ["mergeIntervals"]: mergeIntervals,
     ["segmentSide"]: segmentSide,
@@ -1222,6 +1276,11 @@ function runAroundEngineFactory() {
 const runAroundEngine = runAroundEngineFactory();
 
 export const RUN_AROUND_MIN_SEGMENT_PX: number = runAroundEngine.RUN_AROUND_MIN_SEGMENT_PX;
+export const resolveRunAroundLinePitch: (
+  cssLineHeight: number,
+  paintedLineHeight: number,
+  fallbackLineHeight?: number,
+) => number = runAroundEngine.resolveRunAroundLinePitch;
 export const verticalOverlap: (a: RunAroundRect, b: RunAroundRect) => boolean = runAroundEngine.verticalOverlap;
 export const mergeIntervals: (intervals: Array<[number, number]>) => Array<[number, number]> = runAroundEngine.mergeIntervals;
 export const segmentSide: (left: number, right: number, blocked: Array<[number, number]>) => RunAroundSide = runAroundEngine.segmentSide;

@@ -73,6 +73,8 @@ export type StudioFrame = {
   backgroundHatch?: "none";
   /** Story text flows around this box. Absent means off. */
   runAround?: boolean;
+  /** Wrap direction (InDesign "Wrap To"). Absent means both sides. */
+  runAroundSide?: "both" | "left" | "right" | "largest" | "jump";
   /** Clearance outside the box when runAround is on. Absent uses 2.5 / 2.5 / 1.5 / 1.5 mm. */
   runAroundLeftMm?: number;
   runAroundRightMm?: number;

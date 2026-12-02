@@ -5,6 +5,7 @@ import { cancelCanonicalFrame, requestCanonicalFrame, withCanonicalPages } from 
 import { getQalamPaginationState, QALAM_PAGINATION_REMEASURE_META } from "./QalamPagination";
 import {
   planRunAroundWidgets,
+  resolveRunAroundLinePitch,
   wordEnd,
   runAroundExclusionPx,
   type RunAroundBox,
@@ -40,7 +41,7 @@ const framesOf = new WeakMap<EditorView, RunAroundBox[]>();
 export function runAroundFrameKey(frames: readonly RunAroundBox[]): string {
   return frames.map(frame => [
     frame.page, frame.kind, frame.textShape ?? "", frame.roundnessMm ?? "", frame.angle1Deg ?? "",
-    frame.xMm, frame.yMm, frame.wMm, frame.hMm, frame.runAround ? 1 : 0,
+    frame.xMm, frame.yMm, frame.wMm, frame.hMm, frame.runAround ? 1 : 0, frame.runAroundSide ?? "",
     frame.runAroundLeftMm ?? "", frame.runAroundRightMm ?? "", frame.runAroundTopMm ?? "", frame.runAroundBottomMm ?? "",
   ].join(",")).join(";");
 }
@@ -82,8 +83,8 @@ function widgetElement(widget: PlannedWidget): HTMLElement {
   }
   span.setAttribute("data-run-around-gap", "true");
   // One pixel under an ink-based hole so subpixel glyph widths do not wrap the left run.
-  // A trailing pad (side -3) and a filled geometric hole (side -4) keep their exact width.
-  const width = widget.side === -3 || widget.side === -4 ? widget.size : widget.size > 2 ? widget.size - 1 : widget.size;
+  // A trailing pad (-3), geometric hole (-4), and leading gap (-1.5, sorts after the line break at -2) keep exact width.
+  const width = widget.side === -3 || widget.side === -4 || widget.side === -1.5 ? widget.size : widget.size > 2 ? widget.size - 1 : widget.size;
   // Isolate the hole so the RTL line keeps a run on each side of it.
   span.style.cssText = `display:inline-block;width:${width}px;height:0;font-size:0;line-height:0;vertical-align:baseline;unicode-bidi:isolate;direction:ltr;pointer-events:none;`;
   return span;
@@ -288,7 +289,7 @@ class RunAroundView {
       // that stride skipped a second object below the first.
       const painted = Math.max(1, (sample.bottom - sample.top) / scale);
       const cssHeight = parseFloat(style.lineHeight);
-      const lineHeight = Number.isFinite(cssHeight) && cssHeight > 0 ? Math.min(cssHeight, painted) : painted;
+      const lineHeight = resolveRunAroundLinePitch(cssHeight, painted);
       // The paragraph border box does not move when gap, break, or skip widgets
       // are inserted inside it. Reading coordsAtPos here would follow those
       // widgets and the next measurement would undo the wrap.
