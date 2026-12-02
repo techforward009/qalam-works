@@ -14,6 +14,7 @@ import { frameParagraphNavigationSelection } from "../utils/frameParagraphNaviga
 import type { StudioTextAlign } from "../utils/documentCommands";
 import { applyParagraphAlignment, createFrameHistory, paragraphIndexAt, toolbarParagraphAlign, type FrameAlignSnapshot, type FrameRememberOptions, type ParagraphAlign, type TextEditRange } from "../utils/paragraphAlign";
 import { applyStoryRunAround, type RunAroundRect } from "../utils/runAroundFlow";
+import { cssBorderStyleForPattern } from "../utils/borderPatterns";
 
 export type StudioFrameHistoryBridge = {
   recordFrameEdit: (frameId: string, before: FrameAlignSnapshot, options?: FrameRememberOptions) => void;
@@ -40,12 +41,17 @@ function ParagraphColumn({ parts, aligns, textAlign }: { parts: string[]; aligns
 }
 
 /** A natural-size mirror preserves textarea wrapping even inside a zoom transform. */
-export function StudioTextFrame({ frameId, historyBridge, text, singleLine = false, editable, typography, textColor, textAlign, paragraphAligns, keyboardLayout, wrapExclusions, skipByLeading = false, onFocus, onText, onRestore, onStyle }: {
+export function StudioTextFrame({ frameId, historyBridge, text, singleLine = false, editable, typography, textColor, textAlign, paragraphAligns, keyboardLayout, wrapExclusions, skipByLeading = false, borderWidthMm, borderPattern, borderColor, widthPx, heightPx, onFocus, onText, onRestore, onStyle }: {
   frameId?: string; historyBridge?: StudioFrameHistoryBridge;
   text: string; singleLine?: boolean; editable: boolean; typography?: DocumentStudioSettings["typography"];
   keyboardLayout?: KeyboardLayout | null;
   wrapExclusions?: readonly RunAroundRect[];
   skipByLeading?: boolean;
+  borderWidthMm?: number;
+  borderPattern?: StudioFrame["borderPattern"];
+  borderColor?: string;
+  widthPx?: number;
+  heightPx?: number;
   textColor?: string; textAlign?: StudioTextAlign; paragraphAligns?: ParagraphAlign[];
   onFocus: () => void; onText: (text: string, edit?: TextEditRange) => void;
   onRestore: (snap: { text: string; textAlign?: StudioTextAlign | null; paragraphAligns?: ParagraphAlign[] | null }) => void;
@@ -74,12 +80,16 @@ export function StudioTextFrame({ frameId, historyBridge, text, singleLine = fal
   const leading = blockLeadingPt({type:"paragraph"},family,typography ?? {bodyFontSizePt:12,lineHeight:1.5},"rtl");
   const hasWrap = !singleLine && Boolean(wrapExclusions?.length);
   const paragraphPaint = !singleLine && (Boolean(paragraphAligns?.length) || hasWrap);
-  const wrapKey = wrapExclusions?.map(ex => `${ex.left.toFixed(1)},${ex.top.toFixed(1)},${ex.right.toFixed(1)},${ex.bottom.toFixed(1)},${ex.wrapSide ?? ""},${ex.shape ?? ""}`).join(";") ?? "";
+  const cssBorderStyle = cssBorderStyleForPattern(borderPattern);
+  const borderCss = cssBorderStyle === "none"
+    ? "none"
+    : `${borderWidthMm !== undefined ? `${borderWidthMm}mm` : "1px"} ${cssBorderStyle} ${borderColor ?? "#000"}`;
+  const wrapKey = wrapExclusions?.map(ex => `${ex.left.toFixed(1)},${ex.top.toFixed(1)},${ex.right.toFixed(1)},${ex.bottom.toFixed(1)},${ex.wrapSide ?? ""},${ex.shape ?? ""},${ex.radius?.toFixed(1) ?? ""}`).join(";") ?? "";
   useLayoutEffect(() => {
     const host = visible.current;
     if (!host || singleLine) return;
     applyStoryRunAround(host, wrapExclusions ?? [], "rtl", { skipByLeading, allowInsideFrame: true });
-  }, [text, wrapKey, skipByLeading, singleLine, leading, family, textAlign, paragraphAligns, fontEpoch, paragraphPaint]);
+  }, [text, wrapKey, skipByLeading, singleLine, size, leading, family, textAlign, paragraphAligns, fontEpoch, paragraphPaint, widthPx, heightPx, borderCss]);
   const parts = text.split("\n");
   const snapshot = useCallback((): FrameAlignSnapshot => {
     const input = ref.current;
@@ -263,11 +273,16 @@ export function StudioTextFrame({ frameId, historyBridge, text, singleLine = fal
     });
   }, [singleLine, alignKey, padY.top, padY.bottom]);
   useEffect(() => {
-    if (!singleLine) return;
-    const rerun = () => setFontEpoch(epoch => epoch + 1);
-    document.fonts.addEventListener("loadingdone", rerun);
-    return () => document.fonts.removeEventListener("loadingdone", rerun);
-  }, [singleLine]);
+    if (!singleLine && !hasWrap) return;
+    let active = true;
+    const rerun = () => { if (active) setFontEpoch(epoch => epoch + 1); };
+    document.fonts?.addEventListener?.("loadingdone", rerun);
+    document.fonts?.ready?.then(rerun).catch(() => {});
+    return () => {
+      active = false;
+      document.fonts?.removeEventListener?.("loadingdone", rerun);
+    };
+  }, [singleLine, hasWrap]);
   useEffect(() => {
     const input = ref.current;
     if (!input) return;
@@ -311,7 +326,7 @@ export function StudioTextFrame({ frameId, historyBridge, text, singleLine = fal
     if (ref.current) observer.observe(ref.current);
     return () => { cancelAnimationFrame(raf); observer.disconnect(); document.removeEventListener("pointerdown", pointer, true); document.removeEventListener("selectionchange", update); root?.removeEventListener(FORMATTING_TARGET_CHANGE, update); document.fonts.removeEventListener("loadingdone", update); };
   }, [measure]);
-  const style: CSSProperties = { position:"absolute",inset:0,width:"100%",height:"100%",boxSizing:"border-box",border:"1px solid #000",...(singleLine ? { paddingTop: padY.top, paddingRight: 2, paddingBottom: padY.bottom, paddingLeft: 2 } : { padding: 2 }),fontFamily:family,fontSize:`${size}pt`,lineHeight:`${leading}pt`,fontVariantLigatures:"normal",fontFeatureSettings:"normal",direction:"rtl",unicodeBidi:"plaintext",textIndent:0,tabSize:8,fontKerning:"auto",whiteSpace:singleLine?"nowrap":"pre-wrap",overflowWrap:singleLine?"normal":"break-word",overflow:singleLine?"hidden":undefined,color:textColor ?? "#000",textAlign:textAlign === "justify-all" ? "justify" : textAlign,textAlignLast:textAlign === "justify-all" ? "justify" : undefined };
+  const style: CSSProperties = { position:"absolute",inset:0,width:"100%",height:"100%",boxSizing:"border-box",border:borderCss,...(singleLine ? { paddingTop: padY.top, paddingRight: 2, paddingBottom: padY.bottom, paddingLeft: 2 } : { padding: 2 }),fontFamily:family,fontSize:`${size}pt`,lineHeight:`${leading}pt`,fontVariantLigatures:"normal",fontFeatureSettings:"normal",direction:"rtl",unicodeBidi:"plaintext",textIndent:0,tabSize:8,fontKerning:"auto",whiteSpace:singleLine?"nowrap":"pre-wrap",overflowWrap:singleLine?"normal":"break-word",overflow:singleLine?"hidden":undefined,color:textColor ?? "#000",textAlign:textAlign === "justify-all" ? "justify" : textAlign,textAlignLast:textAlign === "justify-all" ? "justify" : undefined };
   const handlePaste = (event: ReactClipboardEvent<HTMLInputElement | HTMLTextAreaElement>) => {
     if (!singleLine) return;
     event.preventDefault();
