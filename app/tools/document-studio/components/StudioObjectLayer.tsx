@@ -918,10 +918,11 @@ export function StudioObjectLayer({
         const scale = projectionProp ? zoom : rootBox && rootBox.width > 0 ? rootBox.width/pageWidthPx : 1;
         const snap = (value: number, origin = 0) => (Math.round(origin + value * scale) - origin) / scale;
         const projection=projectionProp,slot=projection?facingSlot(frame.page-1,projection):{x:0,y:(frame.page-1)*stride};
-        const left = snap(slot.x+frame.xMm * PX_PER_MM, rootBox?.left);
-        const top = snap(slot.y+frame.yMm * PX_PER_MM, rootBox?.top);
-        const width = Math.max(1, snap(frame.wMm * PX_PER_MM));
-        const height = Math.max(1, snap(frame.hMm * PX_PER_MM));
+        const exactTextBox = frame.kind === "text";
+        const left = exactTextBox ? slot.x + frame.xMm * PX_PER_MM : snap(slot.x+frame.xMm * PX_PER_MM, rootBox?.left);
+        const top = exactTextBox ? slot.y + frame.yMm * PX_PER_MM : snap(slot.y+frame.yMm * PX_PER_MM, rootBox?.top);
+        const width = Math.max(1, exactTextBox ? frame.wMm * PX_PER_MM : snap(frame.wMm * PX_PER_MM));
+        const height = Math.max(1, exactTextBox ? frame.hMm * PX_PER_MM : snap(frame.hMm * PX_PER_MM));
         const active = selected.includes(frame.id) && tool === "select";
         const handTarget = tool === "text" && isPictureBox(frame.kind);
         return (
@@ -1171,7 +1172,7 @@ function FrameShape({
   skipByLeading?: boolean;
 }) {
   if (frame.kind === "text") {
-    return <StudioTextFrame frameId={frame.id} historyBridge={historyBridge} text={frame.text} singleLine={frame.singleLine} paragraphAligns={frame.paragraphAligns} typography={frame.typography} textColor={frame.textColor} textAlign={frame.textAlign} keyboardLayout={keyboardLayout} editable={editable} wrapExclusions={wrapExclusions} skipByLeading={skipByLeading} onFocus={onTextFocus} onText={onText} onRestore={onRestore} onStyle={onStyle} />;
+    return <StudioTextFrame frameId={frame.id} historyBridge={historyBridge} text={frame.text} singleLine={frame.singleLine} paragraphAligns={frame.paragraphAligns} typography={frame.typography} textColor={frame.textColor} textAlign={frame.textAlign} keyboardLayout={keyboardLayout} editable={editable} wrapExclusions={wrapExclusions} skipByLeading={skipByLeading} borderWidthMm={frame.borderWidthMm} borderPattern={frame.borderPattern} borderColor={frame.borderColor} widthPx={width} heightPx={height} onFocus={onTextFocus} onText={onText} onRestore={onRestore} onStyle={onStyle} />;
   }
   // Pixel-space geometry: the 1px stroke is centred on half-pixel edges.
   const hasExplicitNonePattern = frame.borderPattern === "none";

@@ -1039,6 +1039,13 @@ function runAroundEngineFactory() {
     const skipByLeading = options?.skipByLeading === true;
     const allowInsideFrame = options?.allowInsideFrame === true;
     const rootBox = root.getBoundingClientRect();
+    // Convert viewport-scaled getBoundingClientRect() deltas back to unscaled
+    // local CSS pixels so zoomed editors match 100% Print/PDF coordinates.
+    const rootStyle = getComputedStyle(root);
+    const cssWidth = rootStyle.boxSizing === "border-box" ? parseFloat(rootStyle.width) : 0;
+    const unscaledWidth = Number.isFinite(cssWidth) && cssWidth > 0 ? cssWidth : root.offsetWidth;
+    const rawScale = unscaledWidth > 0 && rootBox.width > 0 ? rootBox.width / unscaledWidth : 1;
+    const scale = Number.isFinite(rawScale) && rawScale > 0.01 ? rawScale : 1;
     let inserted = 0;
     const breakSelector = '.qalam-page-break, .qalam-section-break-next-page, [data-document-page-break="true"], [data-document-section-break="true"][data-section-break-type="nextPage"]';
     const selector = contentHeightPx > 0
@@ -1062,8 +1069,8 @@ function runAroundEngineFactory() {
         continue;
       }
       const bounds = el.getBoundingClientRect();
-      const domTop = bounds.top - rootBox.top;
-      const domBottom = bounds.bottom - rootBox.top;
+      const domTop = (bounds.top - rootBox.top) / scale;
+      const domBottom = (bounds.bottom - rootBox.top) / scale;
       if (contentHeightPx > 0 && forcedPage !== null) {
         pageShift = forcedPage * contentHeightPx - domTop;
         forcedPage = null;
@@ -1081,8 +1088,8 @@ function runAroundEngineFactory() {
         if (side) {
           imageFloats.push({
             side,
-            left: bounds.left - rootBox.left - (parseFloat(floatStyle.marginLeft) || 0),
-            right: bounds.right - rootBox.left + (parseFloat(floatStyle.marginRight) || 0),
+            left: (bounds.left - rootBox.left) / scale - (parseFloat(floatStyle.marginLeft) || 0),
+            right: (bounds.right - rootBox.left) / scale + (parseFloat(floatStyle.marginRight) || 0),
             top: blockTop - (parseFloat(floatStyle.marginTop) || 0),
             bottom: blockBottom + (parseFloat(floatStyle.marginBottom) || 0),
           });
@@ -1094,8 +1101,8 @@ function runAroundEngineFactory() {
       const style = getComputedStyle(block);
       const padLeft = parseFloat(style.paddingLeft) || 0;
       const padRight = parseFloat(style.paddingRight) || 0;
-      const contentLeft = bounds.left - rootBox.left + padLeft;
-      const contentRight = bounds.right - rootBox.left - padRight;
+      const contentLeft = (bounds.left - rootBox.left) / scale + padLeft;
+      const contentRight = (bounds.right - rootBox.left) / scale - padRight;
       if (!(contentRight > contentLeft)) {
         lastBottomVirtual = Math.max(lastBottomVirtual, blockBottom);
         continue;
@@ -1182,7 +1189,7 @@ function runAroundEngineFactory() {
           const sample = document.createRange();
           sample.setStart(run[0], 0);
           sample.setEnd(run[0], Math.min(1, run[0].data.length));
-          for (const rect of sample.getClientRects()) painted = Math.max(painted, rect.height);
+          for (const rect of sample.getClientRects()) painted = Math.max(painted, rect.height / scale);
         }
         for (let offset = 0; offset < joined.length && glyphs.length < 8000;) {
           const end = wordEnd(joined, offset);
@@ -1309,7 +1316,7 @@ function runAroundEngineFactory() {
           }
         }
       }
-      const postBottom = (block.getBoundingClientRect().bottom - rootBox.top) + pageShift;
+      const postBottom = (block.getBoundingClientRect().bottom - rootBox.top) / scale + pageShift;
       lastBottomVirtual = Math.max(lastBottomVirtual, postBottom, flow.endY ?? 0);
     }
     return inserted;
