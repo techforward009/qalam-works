@@ -395,4 +395,78 @@ describe("Phase 4: Floating text-frame Run Around coordinate parity", () => {
     expect(objectLayerSrc).toContain("borderWidthMm={frame.borderWidthMm}");
     expect(objectLayerSrc).toContain("borderPattern={frame.borderPattern}");
   });
+
+  it("does not drift scale on unscaled content-box roots with fractional CSS width vs integer offsetWidth", () => {
+    const runContentBoxRoot = (offsetWidthValue: number) => {
+      const root = document.createElement("div");
+      root.setAttribute("dir", "rtl");
+      root.style.boxSizing = "content-box";
+      root.style.width = "601.7px";
+      root.style.height = "800px";
+      root.style.fontSize = "16px";
+      root.style.lineHeight = "26.4px";
+      Object.defineProperty(root, "offsetWidth", { value: offsetWidthValue, configurable: true });
+
+      const p = document.createElement("p");
+      p.setAttribute("dir", "rtl");
+      p.style.margin = "0";
+      p.style.padding = "0";
+      p.style.boxSizing = "border-box";
+      p.style.width = "601.7px";
+      p.style.height = "220px";
+      p.style.fontSize = "16px";
+      p.style.lineHeight = "26.4px";
+      p.textContent = urduText;
+      root.appendChild(p);
+      document.body.appendChild(root);
+
+      root.getBoundingClientRect = () => mockDomRect(0, 0, 601.7, 800);
+      p.getBoundingClientRect = () => mockDomRect(0, 0, 601.7, 220);
+
+      const origCreateRange = document.createRange.bind(document);
+      const spy = vi.spyOn(document, "createRange").mockImplementation(() => {
+        const range = origCreateRange();
+        const origClone = range.cloneRange.bind(range);
+        const sliceLen = () => {
+          try {
+            return range.toString().length;
+          } catch {
+            return 0;
+          }
+        };
+        range.getClientRects = () => [mockDomRect(0, 0, Math.max(4, sliceLen() * 6.5), 18)] as unknown as DOMRectList;
+        range.getBoundingClientRect = () => mockDomRect(0, 0, Math.max(0, sliceLen() * 6.5), 18);
+        range.cloneRange = () => {
+          const cloned = origClone();
+          const startOff = range.startOffset;
+          const endOff = range.endOffset;
+          let collapsedToStart = true;
+          cloned.collapse = (toStart?: boolean) => {
+            collapsedToStart = Boolean(toStart);
+          };
+          cloned.getBoundingClientRect = () => mockDomRect(collapsedToStart ? startOff * 6.5 : endOff * 6.5, 0, 0, 18);
+          return cloned;
+        };
+        return range;
+      });
+
+      try {
+        const exclusions: RunAroundRect[] = [{ left: 200, right: 400, top: 10, bottom: 90 }];
+        const inserted = applyStoryRunAround(root, exclusions, "rtl");
+        const gaps = Array.from(root.querySelectorAll<HTMLElement>('[data-print-run-around="gap"]')).map(el =>
+          parseFloat(el.style.width || "0"),
+        );
+        return { inserted, gaps };
+      } finally {
+        spy.mockRestore();
+        root.remove();
+      }
+    };
+
+    const refExact = runContentBoxRoot(601.7);
+    const integerOffset = runContentBoxRoot(602);
+    expect(refExact.inserted).toBeGreaterThan(0);
+    expect(refExact.gaps.length).toBeGreaterThan(0);
+    expect(integerOffset.gaps).toEqual(refExact.gaps);
+  });
 });
