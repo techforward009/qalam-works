@@ -88,14 +88,11 @@ function hasNonZeroRotation(angle1Deg?: number): boolean {
   return mod > 1e-9 && 360 - mod > 1e-9;
 }
 
-/** Supports unrotated rectangular, elliptical and rounded-rectangle objects, plus rotated rectangular objects and Text Boxes. */
+/** Supports unrotated and rotated rectangular, elliptical, and rounded-rectangle objects and Text Boxes. */
 export function isRunAroundBox(frame: Pick<RunAroundBox, "kind" | "textShape" | "angle1Deg">): boolean {
   if (frame.kind === "line") return false;
-  const rotated = hasNonZeroRotation(frame.angle1Deg);
   if (frame.kind === "text") return frame.textShape !== "ellipse";
-  if (frame.kind === "rect" || frame.kind === "picture-rect") return true;
-  if (rotated) return false;
-  return ["ellipse", "picture-ellipse", "round-rect", "picture-round-rect"].includes(frame.kind);
+  return ["rect", "picture-rect", "ellipse", "picture-ellipse", "round-rect", "picture-round-rect"].includes(frame.kind);
 }
 
 /** Rectangular-only predicate (supports both unrotated and rotated rectangular boxes). */
@@ -104,6 +101,9 @@ export function isRectangularRunAroundBox(frame: Pick<RunAroundBox, "kind" | "te
   return frame.kind === "rect" || frame.kind === "picture-rect";
 }
 
+/** Maximum radial geometric error (mm) for conservative circumscribed contour polygons (~0.19 CSS px). */
+export const CONTOUR_MAX_ERROR_MM = 0.05;
+
 const rotatedExclusionCache = new Map<string, {
   left: number;
   right: number;
@@ -111,6 +111,109 @@ const rotatedExclusionCache = new Map<string, {
   bottom: number;
   polygon: ReadonlyArray<readonly [number, number]>;
 }>();
+
+/**
+ * Generates a strictly conservative (circumscribed) convex polygon around an
+ * ellipse centered at `(cx, cy)` with semi-axes `(rx, ry)`, rotated by CSS
+ * `rotate(-angle1Deg)` around `(pivotX, pivotY)`.
+ *
+ * Every edge is tangent to the true ellipse from the outside, guaranteeing zero
+ * interior intrusion while bounding the radial error to `<= maxErrorMm`.
+ */
+export function circumscribedEllipsePolygon(
+  cx: number,
+  cy: number,
+  rx: number,
+  ry: number,
+  angle1Deg = 0,
+  pivotX = cx,
+  pivotY = cy,
+  maxErrorMm = CONTOUR_MAX_ERROR_MM,
+): ReadonlyArray<readonly [number, number]> {
+  const maxR = Math.max(rx, ry);
+  const eps = Math.max(1e-4, maxErrorMm);
+  const rawSteps = maxR > eps ? Math.ceil(Math.PI / Math.acos(maxR / (maxR + eps))) : 24;
+  // Clamp to [24, 96] and round up to a multiple of 4 for axial symmetry.
+  const n = Math.min(96, Math.max(24, Math.ceil(rawSteps / 4) * 4));
+  const delta = (2 * Math.PI) / n;
+  const secHalf = 1 / Math.cos(delta / 2);
+  const rad = (-angle1Deg * Math.PI) / 180;
+  const cos = Math.cos(rad);
+  const sin = Math.sin(rad);
+  const offsetX = cx - pivotX;
+  const offsetY = cy - pivotY;
+  const pts: Array<readonly [number, number]> = [];
+  for (let i = 0; i < n; i += 1) {
+    const phi = (i + 0.5) * delta;
+    const lx = offsetX + rx * Math.cos(phi) * secHalf;
+    const ly = offsetY + ry * Math.sin(phi) * secHalf;
+    pts.push([
+      pivotX + lx * cos - ly * sin,
+      pivotY + lx * sin + ly * cos,
+    ] as const);
+  }
+  return pts;
+}
+
+/**
+ * Generates a strictly conservative (circumscribed) convex polygon for a
+ * rounded rectangle `[xMin, xMax] x [yMin, yMax]` (relative to `(pivotX, pivotY)`)
+ * with corner radius `radius`, rotated by CSS `rotate(-angle1Deg)`.
+ *
+ * Preserves the 4 exact straight central edges and replaces each 90° corner arc
+ * with tangent segments whose max radial error is `<= maxErrorMm`.
+ */
+export function circumscribedRoundRectPolygon(
+  pivotX: number,
+  pivotY: number,
+  xMin: number,
+  xMax: number,
+  yMin: number,
+  yMax: number,
+  radius: number,
+  angle1Deg = 0,
+  maxErrorMm = CONTOUR_MAX_ERROR_MM,
+): ReadonlyArray<readonly [number, number]> {
+  const halfW = (xMax - xMin) / 2;
+  const halfH = (yMax - yMin) / 2;
+  const r = Math.max(0, Math.min(radius, halfW, halfH));
+  const rad = (-angle1Deg * Math.PI) / 180;
+  const cos = Math.cos(rad);
+  const sin = Math.sin(rad);
+  const toPage = (lx: number, ly: number): readonly [number, number] => [
+    pivotX + lx * cos - ly * sin,
+    pivotY + lx * sin + ly * cos,
+  ];
+  if (r <= 1e-6) {
+    return [
+      toPage(xMin, yMin),
+      toPage(xMax, yMin),
+      toPage(xMax, yMax),
+      toPage(xMin, yMax),
+    ];
+  }
+  const eps = Math.max(1e-4, maxErrorMm);
+  const rawArcSteps = r > eps ? Math.ceil((Math.PI / 2) / (2 * Math.acos(r / (r + eps)))) : 4;
+  const k = Math.min(20, Math.max(4, rawArcSteps));
+  const delta = (Math.PI / 2) / k;
+  const secHalf = 1 / Math.cos(delta / 2);
+  const corners: Array<[number, number, number]> = [
+    [xMax - r, yMin + r, -Math.PI / 2], // Top-Right: -90° -> 0°
+    [xMax - r, yMax - r, 0],            // Bottom-Right: 0° -> 90°
+    [xMin + r, yMax - r, Math.PI / 2],  // Bottom-Left: 90° -> 180°
+    [xMin + r, yMin + r, Math.PI],      // Top-Left: 180° -> 270°
+  ];
+  const pts: Array<readonly [number, number]> = [];
+  for (const [ccx, ccy, startAngle] of corners) {
+    for (let j = 0; j < k; j += 1) {
+      const mid = startAngle + (j + 0.5) * delta;
+      const lx = ccx + r * Math.cos(mid) * secHalf;
+      const ly = ccy + r * Math.sin(mid) * secHalf;
+      pts.push(toPage(lx, ly));
+    }
+  }
+  return pts;
+}
 
 /**
  * Computes the 4 transformed corners of a rectangular frame expanded by its
@@ -143,6 +246,39 @@ export function rotatedRectPolygonMm(
   ] as const);
 }
 
+/** Computes a conservative circumscribed polygon for a rotated elliptical frame in page millimetres. */
+export function rotatedEllipsePolygonMm(
+  frame: Pick<RunAroundBox, "xMm" | "yMm" | "wMm" | "hMm" | "angle1Deg" | "runAroundLeftMm" | "runAroundRightMm" | "runAroundTopMm" | "runAroundBottomMm">,
+): ReadonlyArray<readonly [number, number]> {
+  const clearance = resolvedRunAroundClearance(frame);
+  const pivotX = frame.xMm + frame.wMm / 2;
+  const pivotY = frame.yMm + frame.hMm / 2;
+  const cx = pivotX + (clearance.rightMm - clearance.leftMm) / 2;
+  const cy = pivotY + (clearance.bottomMm - clearance.topMm) / 2;
+  const rx = (frame.wMm + clearance.leftMm + clearance.rightMm) / 2;
+  const ry = (frame.hMm + clearance.topMm + clearance.bottomMm) / 2;
+  return circumscribedEllipsePolygon(cx, cy, rx, ry, frame.angle1Deg ?? 0, pivotX, pivotY);
+}
+
+/** Computes a conservative circumscribed polygon for a rotated rounded-rectangle frame in page millimetres. */
+export function rotatedRoundRectPolygonMm(
+  frame: Pick<RunAroundBox, "xMm" | "yMm" | "wMm" | "hMm" | "roundnessMm" | "angle1Deg" | "runAroundLeftMm" | "runAroundRightMm" | "runAroundTopMm" | "runAroundBottomMm">,
+): ReadonlyArray<readonly [number, number]> {
+  const clearance = resolvedRunAroundClearance(frame);
+  const pivotX = frame.xMm + frame.wMm / 2;
+  const pivotY = frame.yMm + frame.hMm / 2;
+  const xMin = -frame.wMm / 2 - clearance.leftMm;
+  const xMax = frame.wMm / 2 + clearance.rightMm;
+  const yMin = -frame.hMm / 2 - clearance.topMm;
+  const yMax = frame.hMm / 2 + clearance.bottomMm;
+  const rawRoundness = frame.roundnessMm ?? 6.35;
+  const minClearance = Math.min(clearance.leftMm, clearance.rightMm, clearance.topMm, clearance.bottomMm);
+  const effectiveRadius = rawRoundness <= 0
+    ? 0
+    : Math.min(rawRoundness + minClearance, (xMax - xMin) / 2, (yMax - yMin) / 2);
+  return circumscribedRoundRectPolygon(pivotX, pivotY, xMin, xMax, yMin, yMax, effectiveRadius, frame.angle1Deg ?? 0);
+}
+
 /** Box expanded by its clearances, in page millimetres. */
 export function runAroundExclusionMm(frame: RunAroundBox): (RunAroundRect & { page: number }) | null {
   if (frame.runAround !== true || !isRunAroundBox(frame)) return null;
@@ -150,11 +286,21 @@ export function runAroundExclusionMm(frame: RunAroundBox): (RunAroundRect & { pa
   if (!(frame.wMm > 0) || !(frame.hMm > 0)) return null;
   const clearance = resolvedRunAroundClearance(frame);
   const wrapSide = resolvedRunAroundSide(frame.runAroundSide);
+  const shape = frame.kind === "ellipse" || frame.kind === "picture-ellipse"
+    ? "ellipse"
+    : frame.kind === "round-rect" || frame.kind === "picture-round-rect"
+      ? "round-rect"
+      : undefined;
   if (hasNonZeroRotation(frame.angle1Deg)) {
-    const cacheKey = `${frame.xMm},${frame.yMm},${frame.wMm},${frame.hMm},${frame.angle1Deg},${clearance.leftMm},${clearance.rightMm},${clearance.topMm},${clearance.bottomMm}`;
+    const roundKey = shape === "round-rect" ? (frame.roundnessMm ?? 6.35) : "";
+    const cacheKey = `${shape ?? "rect"}|${frame.xMm},${frame.yMm},${frame.wMm},${frame.hMm},${frame.angle1Deg},${roundKey},${clearance.leftMm},${clearance.rightMm},${clearance.topMm},${clearance.bottomMm}`;
     let cached = rotatedExclusionCache.get(cacheKey);
     if (!cached) {
-      const polygon = rotatedRectPolygonMm(frame);
+      const polygon = shape === "ellipse"
+        ? rotatedEllipsePolygonMm(frame)
+        : shape === "round-rect"
+          ? rotatedRoundRectPolygonMm(frame)
+          : rotatedRectPolygonMm(frame);
       let left = Number.POSITIVE_INFINITY;
       let right = Number.NEGATIVE_INFINITY;
       let top = Number.POSITIVE_INFINITY;
@@ -176,6 +322,7 @@ export function runAroundExclusionMm(frame: RunAroundBox): (RunAroundRect & { pa
       top: cached.top,
       bottom: cached.bottom,
       polygon: cached.polygon,
+      ...(shape ? { shape } : {}),
       ...(wrapSide !== "both" ? { wrapSide } : {}),
     };
   }
@@ -183,17 +330,15 @@ export function runAroundExclusionMm(frame: RunAroundBox): (RunAroundRect & { pa
   const right = frame.xMm + frame.wMm + clearance.rightMm;
   const top = frame.yMm - clearance.topMm;
   const bottom = frame.yMm + frame.hMm + clearance.bottomMm;
-  const shape = frame.kind === "ellipse" || frame.kind === "picture-ellipse"
-    ? "ellipse"
-    : frame.kind === "round-rect" || frame.kind === "picture-round-rect"
-      ? "round-rect"
-      : undefined;
+  const rawRoundness = frame.roundnessMm ?? 6.35;
   const radius = shape === "round-rect"
-    ? Math.min(
-        Math.max(0, (frame.roundnessMm ?? 6.35) + Math.min(clearance.leftMm, clearance.rightMm, clearance.topMm, clearance.bottomMm)),
-        (right - left) / 2,
-        (bottom - top) / 2,
-      )
+    ? (rawRoundness <= 0
+      ? 0
+      : Math.min(
+          rawRoundness + Math.min(clearance.leftMm, clearance.rightMm, clearance.topMm, clearance.bottomMm),
+          (right - left) / 2,
+          (bottom - top) / 2,
+        ))
     : undefined;
   return {
     page: frame.page, left, right, top, bottom,
@@ -292,17 +437,30 @@ export function projectExclusionToHostFramePx(
     };
   }
   const polyKey = mm.polygon ? mm.polygon.map(([x, y]) => `${x.toFixed(4)}:${y.toFixed(4)}`).join(",") : `${mm.left.toFixed(4)},${mm.top.toFixed(4)},${mm.right.toFixed(4)},${mm.bottom.toFixed(4)}`;
-  const cacheKey = `${targetFrame.xMm},${targetFrame.yMm},${targetFrame.wMm},${targetFrame.hMm},${targetFrame.angle1Deg ?? 0}|${polyKey}|${mm.wrapSide ?? ""}`;
+  const cacheKey = `${targetFrame.xMm},${targetFrame.yMm},${targetFrame.wMm},${targetFrame.hMm},${targetFrame.angle1Deg ?? 0}|${mm.shape ?? ""}|${mm.radius !== undefined ? mm.radius.toFixed(4) : ""}|${polyKey}|${mm.wrapSide ?? ""}`;
   if (hostProjectionCache.has(cacheKey)) return hostProjectionCache.get(cacheKey) ?? null;
 
-  const pagePoly: ReadonlyArray<readonly [number, number]> = mm.polygon && mm.polygon.length >= 3
-    ? mm.polygon
-    : [
-        [mm.left, mm.top],
-        [mm.right, mm.top],
-        [mm.right, mm.bottom],
-        [mm.left, mm.bottom],
-      ];
+  let pagePoly: ReadonlyArray<readonly [number, number]>;
+  if (mm.polygon && mm.polygon.length >= 3) {
+    pagePoly = mm.polygon;
+  } else if (mm.shape === "ellipse") {
+    const ecx = (mm.left + mm.right) / 2;
+    const ecy = (mm.top + mm.bottom) / 2;
+    pagePoly = circumscribedEllipsePolygon(ecx, ecy, (mm.right - mm.left) / 2, (mm.bottom - mm.top) / 2, 0);
+  } else if (mm.shape === "round-rect" && (mm.radius ?? 0) > 0) {
+    const rcx = (mm.left + mm.right) / 2;
+    const rcy = (mm.top + mm.bottom) / 2;
+    const rhw = (mm.right - mm.left) / 2;
+    const rhh = (mm.bottom - mm.top) / 2;
+    pagePoly = circumscribedRoundRectPolygon(rcx, rcy, -rhw, rhw, -rhh, rhh, mm.radius ?? 0, 0);
+  } else {
+    pagePoly = [
+      [mm.left, mm.top],
+      [mm.right, mm.top],
+      [mm.right, mm.bottom],
+      [mm.left, mm.bottom],
+    ];
+  }
   const hcx = targetFrame.xMm + targetFrame.wMm / 2;
   const hcy = targetFrame.yMm + targetFrame.hMm / 2;
   const halfW = targetFrame.wMm / 2;
@@ -335,6 +493,7 @@ export function projectExclusionToHostFramePx(
         top,
         bottom,
         polygon: localPolygon,
+        ...(mm.shape ? { shape: mm.shape } : {}),
         ...(mm.wrapSide ? { wrapSide: mm.wrapSide } : {}),
       };
   if (hostProjectionCache.size > 256) hostProjectionCache.clear();
@@ -629,7 +788,7 @@ function runAroundEngineFactory() {
       .filter(bottom => bottom > line.top + 1e-6)
       .sort((a, b) => a - b);
     if (!(height > 0)) return bottoms.length ? bottoms[0] : line.bottom;
-    if (exclusions.some(exclusion => exclusion.shape)) {
+    if (exclusions.some(exclusion => exclusion.shape || (exclusion.polygon && exclusion.polygon.length >= 3))) {
       const last = bottoms.length ? bottoms[bottoms.length - 1] : line.bottom;
       for (let top = line.top + height; top < last - 1e-6; top += height) {
         if (!splitLineAroundExclusions({ ...line, top, bottom: top + height }, exclusions, minWidth).skip) return top;

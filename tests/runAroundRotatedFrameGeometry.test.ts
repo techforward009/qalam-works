@@ -50,16 +50,17 @@ function makeGlyphs(count: number, width = 24, spaceWidth = 4) {
 }
 
 describe("Phase 7: Rotated floating text-frame polygon exclusion geometry", () => {
-  it("supports rotated rectangular frames (text, rect, picture-rect) while rejecting lines and rotated curves", () => {
+  it("supports rotated rectangular, elliptical, and rounded-rectangle frames while rejecting lines", () => {
     expect(isRunAroundBox({ kind: "text", angle1Deg: 30 })).toBe(true);
     expect(isRunAroundBox({ kind: "rect", angle1Deg: -45 })).toBe(true);
     expect(isRunAroundBox({ kind: "picture-rect", angle1Deg: 90 })).toBe(true);
     expect(isRunAroundBox({ kind: "text", textShape: "ellipse", angle1Deg: 0 })).toBe(false);
     expect(isRunAroundBox({ kind: "line", angle1Deg: 0 })).toBe(false);
     expect(isRunAroundBox({ kind: "ellipse", angle1Deg: 0 })).toBe(true);
-    expect(isRunAroundBox({ kind: "ellipse", angle1Deg: 15 })).toBe(false);
-    expect(isRunAroundBox({ kind: "picture-ellipse", angle1Deg: 30 })).toBe(false);
-    expect(isRunAroundBox({ kind: "round-rect", angle1Deg: 15 })).toBe(false);
+    expect(isRunAroundBox({ kind: "ellipse", angle1Deg: 15 })).toBe(true);
+    expect(isRunAroundBox({ kind: "picture-ellipse", angle1Deg: 30 })).toBe(true);
+    expect(isRunAroundBox({ kind: "round-rect", angle1Deg: 15 })).toBe(true);
+    expect(isRunAroundBox({ kind: "picture-round-rect", angle1Deg: -30 })).toBe(true);
   });
 
   it("0° preserves existing unrotated behavior with no polygon overhead", () => {
