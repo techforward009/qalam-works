@@ -255,30 +255,32 @@ export function runAroundContentExclusionPx(
   };
 }
 
+const hostProjectionCache = new Map<string, RunAroundRect | null>();
+
 /**
- * Exclusions from `wrappingFrames` translated into a floating text frame's local
- * pixel coordinates (origin = target frame's top-left border box). Only frames
- * whose exclusion intersects the target frame's bounds are returned.
+ * Inverse-projects a page-space exclusion (rotated or unrotated) into a
+ * host floating text frame's local border-box pixel coordinates.
+ *
+ * Host forward transform (CSS `rotate(-hostAngle)` around `(hcx, hcy)`):
+ *   x = hcx + (u - w/2) cos(-a) - (v - h/2) sin(-a)
+ *   y = hcy + (u - w/2) sin(-a) + (v - h/2) cos(-a)
+ * Inverse transform (rotate by `+hostAngle`):
+ *   u = w/2 + (x - hcx) cos(a) - (y - hcy) sin(a)
+ *   v = h/2 + (x - hcx) sin(a) + (y - hcy) cos(a)
  */
-export function runAroundFrameExclusionsPx(
-  targetFrame: Pick<RunAroundBox, "page" | "xMm" | "yMm" | "wMm" | "hMm">,
-  wrappingFrames: readonly RunAroundBox[],
-): RunAroundRect[] {
-  if (![targetFrame.xMm, targetFrame.yMm, targetFrame.wMm, targetFrame.hMm].every(finite)) return [];
-  if (!(targetFrame.wMm > 0) || !(targetFrame.hMm > 0)) return [];
+export function projectExclusionToHostFramePx(
+  targetFrame: Pick<RunAroundBox, "page" | "xMm" | "yMm" | "wMm" | "hMm" | "angle1Deg">,
+  mm: RunAroundRect & { page: number },
+): RunAroundRect | null {
   const frameW = targetFrame.wMm * PX_PER_MM;
   const frameH = targetFrame.hMm * PX_PER_MM;
-  const results: RunAroundRect[] = [];
-  for (const frame of wrappingFrames) {
-    if (frame.page !== targetFrame.page) continue;
-    const mm = runAroundExclusionMm(frame);
-    if (!mm) continue;
+  if (!hasNonZeroRotation(targetFrame.angle1Deg)) {
     const left = (mm.left - targetFrame.xMm) * PX_PER_MM;
     const right = (mm.right - targetFrame.xMm) * PX_PER_MM;
     const top = (mm.top - targetFrame.yMm) * PX_PER_MM;
     const bottom = (mm.bottom - targetFrame.yMm) * PX_PER_MM;
-    if (right <= 0 || left >= frameW || bottom <= 0 || top >= frameH) continue;
-    results.push({
+    if (right <= 0 || left >= frameW || bottom <= 0 || top >= frameH) return null;
+    return {
       left,
       right,
       top,
@@ -287,7 +289,78 @@ export function runAroundFrameExclusionsPx(
       ...(mm.shape ? { shape: mm.shape, contourTop: top, contourBottom: bottom } : {}),
       ...(mm.radius !== undefined ? { radius: mm.radius * PX_PER_MM } : {}),
       ...(mm.wrapSide ? { wrapSide: mm.wrapSide } : {}),
-    });
+    };
+  }
+  const polyKey = mm.polygon ? mm.polygon.map(([x, y]) => `${x.toFixed(4)}:${y.toFixed(4)}`).join(",") : `${mm.left.toFixed(4)},${mm.top.toFixed(4)},${mm.right.toFixed(4)},${mm.bottom.toFixed(4)}`;
+  const cacheKey = `${targetFrame.xMm},${targetFrame.yMm},${targetFrame.wMm},${targetFrame.hMm},${targetFrame.angle1Deg ?? 0}|${polyKey}|${mm.wrapSide ?? ""}`;
+  if (hostProjectionCache.has(cacheKey)) return hostProjectionCache.get(cacheKey) ?? null;
+
+  const pagePoly: ReadonlyArray<readonly [number, number]> = mm.polygon && mm.polygon.length >= 3
+    ? mm.polygon
+    : [
+        [mm.left, mm.top],
+        [mm.right, mm.top],
+        [mm.right, mm.bottom],
+        [mm.left, mm.bottom],
+      ];
+  const hcx = targetFrame.xMm + targetFrame.wMm / 2;
+  const hcy = targetFrame.yMm + targetFrame.hMm / 2;
+  const halfW = targetFrame.wMm / 2;
+  const halfH = targetFrame.hMm / 2;
+  const invRad = ((targetFrame.angle1Deg ?? 0) * Math.PI) / 180;
+  const cos = Math.cos(invRad);
+  const sin = Math.sin(invRad);
+
+  let left = Number.POSITIVE_INFINITY;
+  let right = Number.NEGATIVE_INFINITY;
+  let top = Number.POSITIVE_INFINITY;
+  let bottom = Number.NEGATIVE_INFINITY;
+  const localPolygon: Array<readonly [number, number]> = pagePoly.map(([x, y]) => {
+    const dx = x - hcx;
+    const dy = y - hcy;
+    const uPx = (halfW + dx * cos - dy * sin) * PX_PER_MM;
+    const vPx = (halfH + dx * sin + dy * cos) * PX_PER_MM;
+    if (uPx < left) left = uPx;
+    if (uPx > right) right = uPx;
+    if (vPx < top) top = vPx;
+    if (vPx > bottom) bottom = vPx;
+    return [uPx, vPx] as const;
+  });
+
+  const result: RunAroundRect | null = (right <= 0 || left >= frameW || bottom <= 0 || top >= frameH)
+    ? null
+    : {
+        left,
+        right,
+        top,
+        bottom,
+        polygon: localPolygon,
+        ...(mm.wrapSide ? { wrapSide: mm.wrapSide } : {}),
+      };
+  if (hostProjectionCache.size > 256) hostProjectionCache.clear();
+  hostProjectionCache.set(cacheKey, result);
+  return result;
+}
+
+/**
+ * Exclusions from `wrappingFrames` translated (and inverse-rotated when the
+ * host frame itself is rotated) into a floating text frame's local border-box
+ * pixel coordinates. Only frames whose projected exclusion intersects the host
+ * frame's local bounds are returned.
+ */
+export function runAroundFrameExclusionsPx(
+  targetFrame: Pick<RunAroundBox, "page" | "xMm" | "yMm" | "wMm" | "hMm" | "angle1Deg">,
+  wrappingFrames: readonly RunAroundBox[],
+): RunAroundRect[] {
+  if (![targetFrame.xMm, targetFrame.yMm, targetFrame.wMm, targetFrame.hMm].every(finite)) return [];
+  if (!(targetFrame.wMm > 0) || !(targetFrame.hMm > 0)) return [];
+  const results: RunAroundRect[] = [];
+  for (const frame of wrappingFrames) {
+    if (frame.page !== targetFrame.page) continue;
+    const mm = runAroundExclusionMm(frame);
+    if (!mm) continue;
+    const projected = projectExclusionToHostFramePx(targetFrame, mm);
+    if (projected) results.push(projected);
   }
   return results;
 }
@@ -1171,6 +1244,83 @@ function runAroundEngineFactory() {
     return guard;
   }
 
+  function parseTransformLinear(transform: string): [number, number, number, number] | null {
+    if (!transform || transform === "none") return null;
+    const mat = /^matrix\(\s*([^,]+),\s*([^,]+),\s*([^,]+),\s*([^,]+),/.exec(transform);
+    if (mat) {
+      const a = parseFloat(mat[1]);
+      const b = parseFloat(mat[2]);
+      const c = parseFloat(mat[3]);
+      const d = parseFloat(mat[4]);
+      if (Number.isFinite(a) && Number.isFinite(b) && Number.isFinite(c) && Number.isFinite(d)) {
+        return [a, b, c, d];
+      }
+    }
+    const mat3d = /^matrix3d\(\s*([^)]+)\)/.exec(transform);
+    if (mat3d) {
+      const vals = mat3d[1].split(",").map(v => parseFloat(v.trim()));
+      if (vals.length >= 6 && Number.isFinite(vals[0]) && Number.isFinite(vals[1]) && Number.isFinite(vals[4]) && Number.isFinite(vals[5])) {
+        return [vals[0], vals[1], vals[4], vals[5]];
+      }
+    }
+    // Fallback for test environments (e.g. happy-dom/jsdom) that do not serialize
+    // `rotate(...)` / `scale(...)` into `matrix(...)`.
+    const rot = /rotate\(\s*([-+]?\d*\.?\d+)deg\s*\)/.exec(transform);
+    if (rot) {
+      const rad = (parseFloat(rot[1]) * Math.PI) / 180;
+      const cos = Math.cos(rad);
+      const sin = Math.sin(rad);
+      return [cos, sin, -sin, cos];
+    }
+    return null;
+  }
+
+  function accumulatedLinearTransform(el: HTMLElement): [number, number, number, number] {
+    let a = 1;
+    let b = 0;
+    let c = 0;
+    let d = 1;
+    let cur: HTMLElement | null = el;
+    while (cur) {
+      const parsed = parseTransformLinear(getComputedStyle(cur).transform);
+      if (parsed) {
+        const [pa, pb, pc, pd] = parsed;
+        const na = pa * a + pc * b;
+        const nb = pb * a + pd * b;
+        const nc = pa * c + pc * d;
+        const nd = pb * c + pd * d;
+        a = na;
+        b = nb;
+        c = nc;
+        d = nd;
+      }
+      cur = cur.parentElement;
+    }
+    return [a, b, c, d];
+  }
+
+  function borderBoxSize(el: HTMLElement, style: CSSStyleDeclaration): { width: number; height: number } {
+    const rawW = parseFloat(style.width);
+    const rawH = parseFloat(style.height);
+    if (!Number.isFinite(rawW) || !Number.isFinite(rawH)) {
+      return { width: el.offsetWidth, height: el.offsetHeight };
+    }
+    if (style.boxSizing === "border-box") {
+      return { width: rawW, height: rawH };
+    }
+    const width = rawW
+      + (parseFloat(style.paddingLeft) || 0)
+      + (parseFloat(style.paddingRight) || 0)
+      + (parseFloat(style.borderLeftWidth) || 0)
+      + (parseFloat(style.borderRightWidth) || 0);
+    const height = rawH
+      + (parseFloat(style.paddingTop) || 0)
+      + (parseFloat(style.paddingBottom) || 0)
+      + (parseFloat(style.borderTopWidth) || 0)
+      + (parseFloat(style.borderBottomWidth) || 0);
+    return { width, height };
+  }
+
   function applyStoryRunAround(
     root: HTMLElement,
     exclusions: readonly RunAroundRect[],
@@ -1200,6 +1350,45 @@ function runAroundEngineFactory() {
     const unscaledWidth = Number.isFinite(cssWidth) && cssWidth > 0 ? cssWidth : root.offsetWidth;
     const rawScale = unscaledWidth > 0 && rootBox.width > 0 ? rootBox.width / unscaledWidth : 1;
     const scale = Number.isFinite(rawScale) && rawScale > 0.01 ? rawScale : 1;
+    // When a host floating text frame (or its ancestor) is rotated, viewport
+    // getBoundingClientRect() returns rotated AABBs. Recover exact untransformed
+    // host-local border-box coordinates by inverting the accumulated 2x2 CSS
+    // transform on the exact AABB-center delta between `el` and `root`.
+    const rootTransform = allowInsideFrame ? accumulatedLinearTransform(root) : [1, 0, 0, 1] as [number, number, number, number];
+    const rootDet = rootTransform[0] * rootTransform[3] - rootTransform[1] * rootTransform[2];
+    const isRotatedHost = allowInsideFrame
+      && Math.abs(rootDet) > 1e-6
+      && (Math.abs(rootTransform[1]) > 1e-4 || Math.abs(rootTransform[2]) > 1e-4 || rootTransform[0] < 0 || rootTransform[3] < 0);
+    const rootLocalSize = isRotatedHost ? borderBoxSize(root, rootStyle) : { width: 0, height: 0 };
+    const rootCenterX = (rootBox.left + rootBox.right) / 2;
+    const rootCenterY = (rootBox.top + rootBox.bottom) / 2;
+    const invA = isRotatedHost ? rootTransform[3] / rootDet : 1;
+    const invB = isRotatedHost ? -rootTransform[1] / rootDet : 0;
+    const invC = isRotatedHost ? -rootTransform[2] / rootDet : 0;
+    const invD = isRotatedHost ? rootTransform[0] / rootDet : 1;
+    const localBoxOf = (el: HTMLElement, elStyle?: CSSStyleDeclaration): { left: number; right: number; top: number; bottom: number } => {
+      const box = el.getBoundingClientRect();
+      if (!isRotatedHost) {
+        return {
+          left: (box.left - rootBox.left) / scale,
+          right: (box.right - rootBox.left) / scale,
+          top: (box.top - rootBox.top) / scale,
+          bottom: (box.bottom - rootBox.top) / scale,
+        };
+      }
+      const st = elStyle ?? getComputedStyle(el);
+      const size = borderBoxSize(el, st);
+      const dx = (box.left + box.right) / 2 - rootCenterX;
+      const dy = (box.top + box.bottom) / 2 - rootCenterY;
+      const cx = rootLocalSize.width / 2 + invA * dx + invC * dy;
+      const cy = rootLocalSize.height / 2 + invB * dx + invD * dy;
+      return {
+        left: cx - size.width / 2,
+        right: cx + size.width / 2,
+        top: cy - size.height / 2,
+        bottom: cy + size.height / 2,
+      };
+    };
     let inserted = 0;
     const breakSelector = '.qalam-page-break, .qalam-section-break-next-page, [data-document-page-break="true"], [data-document-section-break="true"][data-section-break-type="nextPage"]';
     const selector = contentHeightPx > 0
@@ -1222,9 +1411,10 @@ function runAroundEngineFactory() {
         }
         continue;
       }
-      const bounds = el.getBoundingClientRect();
-      const domTop = (bounds.top - rootBox.top) / scale;
-      const domBottom = (bounds.bottom - rootBox.top) / scale;
+      const elStyle = getComputedStyle(el);
+      const localBounds = localBoxOf(el, elStyle);
+      const domTop = localBounds.top;
+      const domBottom = localBounds.bottom;
       if (contentHeightPx > 0 && forcedPage !== null) {
         pageShift = forcedPage * contentHeightPx - domTop;
         forcedPage = null;
@@ -1237,13 +1427,13 @@ function runAroundEngineFactory() {
         continue;
       }
       if (el.matches("figure.qalam-document-image, [data-resize-container][data-image-float]")) {
-        const floatStyle = getComputedStyle(el);
+        const floatStyle = elStyle;
         const side = floatStyle.cssFloat === "left" ? "left" : floatStyle.cssFloat === "right" ? "right" : null;
         if (side) {
           imageFloats.push({
             side,
-            left: (bounds.left - rootBox.left) / scale - (parseFloat(floatStyle.marginLeft) || 0),
-            right: (bounds.right - rootBox.left) / scale + (parseFloat(floatStyle.marginRight) || 0),
+            left: localBounds.left - (parseFloat(floatStyle.marginLeft) || 0),
+            right: localBounds.right + (parseFloat(floatStyle.marginRight) || 0),
             top: blockTop - (parseFloat(floatStyle.marginTop) || 0),
             bottom: blockBottom + (parseFloat(floatStyle.marginBottom) || 0),
           });
@@ -1252,11 +1442,11 @@ function runAroundEngineFactory() {
         continue;
       }
       const block = el;
-      const style = getComputedStyle(block);
+      const style = elStyle;
       const padLeft = parseFloat(style.paddingLeft) || 0;
       const padRight = parseFloat(style.paddingRight) || 0;
-      const contentLeft = (bounds.left - rootBox.left) / scale + padLeft;
-      const contentRight = (bounds.right - rootBox.left) / scale - padRight;
+      const contentLeft = localBounds.left + padLeft;
+      const contentRight = localBounds.right - padRight;
       if (!(contentRight > contentLeft)) {
         lastBottomVirtual = Math.max(lastBottomVirtual, blockBottom);
         continue;
@@ -1340,12 +1530,14 @@ function runAroundEngineFactory() {
           copies.push(span.firstChild as Text);
         }
         document.body.appendChild(probe);
-        for (const node of run) {
+        const sampleNodes = isRotatedHost ? copies : run;
+        const sampleScale = isRotatedHost ? 1 : scale;
+        for (const node of sampleNodes) {
           if (!node.data.trim()) continue;
           const sample = document.createRange();
           sample.setStart(node, 0);
           sample.setEnd(node, Math.min(1, node.data.length));
-          for (const rect of sample.getClientRects()) painted = Math.max(painted, rect.height / scale);
+          for (const rect of sample.getClientRects()) painted = Math.max(painted, rect.height / sampleScale);
         }
         for (let offset = 0; offset < joined.length && glyphs.length < 8000;) {
           const end = wordEnd(joined, offset);
@@ -1508,7 +1700,7 @@ function runAroundEngineFactory() {
           }
         }
       }
-      const postBottom = (block.getBoundingClientRect().bottom - rootBox.top) / scale + pageShift;
+      const postBottom = localBoxOf(block).bottom + pageShift;
       lastBottomVirtual = Math.max(lastBottomVirtual, postBottom, flow.endY ?? 0);
     }
     return inserted;
