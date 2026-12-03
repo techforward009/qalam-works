@@ -45,7 +45,8 @@ describe("run-around line splitting", () => {
     }
     expect(runAroundExclusionMm(box({ runAround: true, kind: "line" }))).toBeNull();
     expect(runAroundExclusionMm(box({ runAround: true, kind: "text", textShape: "ellipse" }))).toBeNull();
-    expect(runAroundExclusionMm(box({ runAround: true, kind: "ellipse", angle1Deg: 15 }))).toBeNull();
+    expect(runAroundExclusionMm(box({ runAround: true, kind: "ellipse", angle1Deg: 15 }))?.polygon?.length).toBeGreaterThanOrEqual(24);
+    expect(runAroundExclusionMm(box({ runAround: true, kind: "round-rect", angle1Deg: 15 }))?.polygon?.length).toBeGreaterThanOrEqual(16);
     expect(runAroundExclusionMm(box({ runAround: true, angle1Deg: 15 }))?.polygon).toHaveLength(4);
     expect(runAroundExclusionMm(box({ runAround: true, angle1Deg: 0 }))).not.toBeNull();
   });
