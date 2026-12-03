@@ -220,6 +220,8 @@ interface FlowPlan {
   align?: string | null;
   /** Snap vertical skip height beneath an obstacle to the next leading increment. */
   skipByLeading?: boolean;
+  /** When true, CSS white-space preserves trailing spaces before inline-block gaps (e.g. pre-wrap). */
+  preserveSpaces?: boolean;
   /** When present, justified segments become fixed boxes and the hole stays put. */
   segments?: Array<{ from: number; to: number; width: number; wordSpacing: number; edge: "left" | "right" }>;
 }
@@ -969,7 +971,7 @@ function runAroundEngineFactory() {
       for (const piece of layout.pieces) {
         if (piece.gapAfter > 0.5 && piece.to < glyphs.length) {
           let size = piece.gapAfter;
-          if (!fill) {
+          if (!fill && !flow?.preserveSpaces) {
             for (let cursor = piece.to - 1; cursor >= piece.from && glyphs[cursor].space; cursor -= 1) size += glyphs[cursor].width;
           }
           widgets.push({ pos: glyphs[piece.to].pos, kind: "gap", size, side: fill ? -4 : -1 });
@@ -989,7 +991,25 @@ function runAroundEngineFactory() {
     return widgets;
   }
 
-  function printSpacer(widget: FlowWidget): HTMLElement {
+  function ensureRunAroundBidiGuardStyle(doc: Document | null | undefined): void {
+    if (!doc || !doc.head) return;
+    if (doc.getElementById("qalam-run-around-bidi-guard")) return;
+    const style = doc.createElement("style");
+    style.id = "qalam-run-around-bidi-guard";
+    // Build CSS escapes via String.fromCharCode so runAroundBrowserProgram()
+    // serialization (Function.prototype.toString -> new Function) never loses backslashes.
+    const rlm = String.fromCharCode(0x200f);
+    const lrm = String.fromCharCode(0x200e);
+    style.textContent = [
+      `[data-print-run-around="bidi"][data-run-around-dir="rtl"]::before,[data-print-run-around="bidi"][data-run-around-dir="rtl"]::after{content:"${rlm}";}`,
+      `[data-print-run-around="bidi"][data-run-around-dir="ltr"]::before,[data-print-run-around="bidi"][data-run-around-dir="ltr"]::after{content:"${lrm}";}`,
+      `[data-run-around-bidi="true"][data-run-around-dir="rtl"]::before,[data-run-around-bidi="true"][data-run-around-dir="rtl"]::after{content:"${rlm}";}`,
+      `[data-run-around-bidi="true"][data-run-around-dir="ltr"]::before,[data-run-around-bidi="true"][data-run-around-dir="ltr"]::after{content:"${lrm}";}`,
+    ].join("");
+    doc.head.appendChild(style);
+  }
+
+  function printSpacer(widget: FlowWidget, direction: "rtl" | "ltr" = "rtl"): HTMLElement {
     if (widget.kind === "break") {
       const rule = document.createElement("br");
       rule.setAttribute("data-print-run-around", "break");
@@ -1015,7 +1035,16 @@ function runAroundEngineFactory() {
     }
     const width = widget.side === -3 || widget.side === -4 || widget.side === -1.5 ? widget.size : widget.size > 2 ? widget.size - 1 : widget.size;
     span.style.cssText = `display:inline-block;width:${width}px;height:0;font-size:0;line-height:0;vertical-align:baseline;unicode-bidi:isolate;direction:ltr;`;
-    return span;
+    if (widget.side === -3) return span;
+    // Wrap horizontal exclusion gaps in a directional inline guard so UAX #9 never
+    // merges opposite-direction runs across the gap (e.g. "Urdu" + [gap] + "2026" in RTL).
+    const guard = document.createElement("span");
+    guard.setAttribute("aria-hidden", "true");
+    guard.setAttribute("data-print-run-around", "bidi");
+    guard.setAttribute("data-run-around-dir", direction);
+    guard.style.cssText = "display:inline;font-size:0;line-height:0;";
+    guard.appendChild(span);
+    return guard;
   }
 
   function applyStoryRunAround(
@@ -1033,6 +1062,7 @@ function runAroundEngineFactory() {
     });
     root.normalize();
     if (!exclusions.length) return 0;
+    ensureRunAroundBidiGuardStyle(root.ownerDocument);
     const contentHeightPx = options && typeof options.contentHeightPx === "number" && options.contentHeightPx > 0
       ? options.contentHeightPx
       : 0;
@@ -1200,9 +1230,13 @@ function runAroundEngineFactory() {
           range.setEnd(finish.node, finish.offset);
           const rects = [...range.getClientRects()];
           let ink = 0;
+          let minLeft = Number.POSITIVE_INFINITY;
+          let maxRight = Number.NEGATIVE_INFINITY;
           const byLine = new Map<number, { min: number; max: number }>();
           for (const rect of rects) {
             if (rect.width <= 0) continue;
+            minLeft = Math.min(minLeft, rect.left);
+            maxRight = Math.max(maxRight, rect.right);
             const key = Math.round(rect.top);
             const band = byLine.get(key) ?? { min: rect.left, max: rect.right };
             band.min = Math.min(band.min, rect.left);
@@ -1214,12 +1248,22 @@ function runAroundEngineFactory() {
           startCaret.collapse(true);
           const endCaret = range.cloneRange();
           endCaret.collapse(false);
-          const advance = Math.abs(endCaret.getBoundingClientRect().left - startCaret.getBoundingClientRect().left);
-          // Matches RunAroundLayout's advanceWidth() in the single-line nowrap probe.
-          const shaped = advance > 0 ? advance : ink;
+          const startLeft = startCaret.getBoundingClientRect().left;
+          const endLeft = endCaret.getBoundingClientRect().left;
+          const advance = Math.abs(endLeft - startLeft);
           const live = pointAt(run, offset);
           const slice = joined.slice(offset, end);
           const blank = !slice.trim();
+          // At RTL/LTR bidi boundaries, collapsed caret positions can jump across the
+          // entire opposite-direction run (even backwards, e.g. end of "2026" in RTL),
+          // and zero-width Nastaliq spaces (ink=0) before an LTR run can report a huge advance.
+          const maxSpaceAdvance = Math.max(12, parseFloat(style.fontSize) || 16);
+          const caretOnToken = ink > 0
+            && startLeft >= minLeft - 6 && startLeft <= maxRight + 6
+            && endLeft >= minLeft - 6 && endLeft <= maxRight + 6;
+          const shaped = blank
+            ? (advance > 0 && advance <= maxSpaceAdvance ? advance : ink)
+            : (advance > 0 && caretOnToken ? advance : ink);
           glyphs.push({ pos: glyphs.length, width: shaped > 0 ? Math.round(shaped * 100) / 100 : (blank ? 0 : fallbackWidth), node: live.node, offset: live.offset, space: blank });
           offset = end;
         }
@@ -1235,12 +1279,24 @@ function runAroundEngineFactory() {
       if (alignName === "justify" || alignName === "justify-all") block.style.setProperty("text-justify", "inter-word");
       const blockDirAttr = block.getAttribute("dir") || block.style.direction || style.direction;
       const blockDirection: "rtl" | "ltr" = blockDirAttr === "ltr" ? "ltr" : blockDirAttr === "rtl" ? "rtl" : direction;
+      // If a wrapped paragraph uses `unicode-bidi: plaintext`, UAX #9 treats every
+      // inserted `<br>` as a fresh bidi paragraph whose base direction would flip
+      // whenever a continuation line happens to begin with an opposite-script word
+      // (e.g. "Urdu 2026" at the start of line 4 in an RTL frame). Lock the block
+      // to its resolved `blockDirection` so every wrapped line keeps the same base direction.
+      if (style.unicodeBidi === "plaintext") {
+        block.style.direction = blockDirection;
+        block.style.unicodeBidi = "isolate";
+      }
       const indent = parseFloat(style.textIndent) || 0;
       const justifySegments: Array<{ from: number; to: number; width: number; wordSpacing: number; edge: "left" | "right" }> = [];
+      const preserveSpaces = allowInsideFrame
+        && (style.whiteSpace === "pre-wrap" || style.whiteSpace === "pre" || style.whiteSpace === "break-spaces");
       const flow: FlowPlan = {
         pages: contentHeightPx > 0 ? { stride: contentHeightPx, marginTop: 0, contentBottom: contentHeightPx } : null,
         align: alignName,
         skipByLeading,
+        preserveSpaces,
         segments: justifySegments,
       };
       const planned = planRunAroundWidgets(
@@ -1311,7 +1367,7 @@ function runAroundEngineFactory() {
           const splitOffset = Math.min(glyph.offset, glyph.node.data.length);
           const host = splitOffset === 0 ? glyph.node : glyph.node.splitText(splitOffset);
           for (const widget of atPos) {
-            host.parentNode?.insertBefore(printSpacer(widget), host);
+            host.parentNode?.insertBefore(printSpacer(widget, blockDirection), host);
             inserted += 1;
           }
         }

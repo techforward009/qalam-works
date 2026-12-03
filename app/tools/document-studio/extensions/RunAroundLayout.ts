@@ -35,6 +35,7 @@ interface PlannedWidget {
   kind: "gap" | "break" | "skip" | "space";
   size: number;
   side: number;
+  dir?: "rtl" | "ltr";
 }
 
 const framesOf = new WeakMap<EditorView, RunAroundBox[]>();
@@ -71,6 +72,22 @@ function insideTable(doc: PMNode, pos: number): boolean {
   return false;
 }
 
+function ensureEditorRunAroundBidiGuardStyle(doc: Document | null | undefined): void {
+  if (!doc || !doc.head) return;
+  if (doc.getElementById("qalam-run-around-bidi-guard")) return;
+  const style = doc.createElement("style");
+  style.id = "qalam-run-around-bidi-guard";
+  const rlm = String.fromCharCode(0x200f);
+  const lrm = String.fromCharCode(0x200e);
+  style.textContent = [
+    `[data-print-run-around="bidi"][data-run-around-dir="rtl"]::before,[data-print-run-around="bidi"][data-run-around-dir="rtl"]::after{content:"${rlm}";}`,
+    `[data-print-run-around="bidi"][data-run-around-dir="ltr"]::before,[data-print-run-around="bidi"][data-run-around-dir="ltr"]::after{content:"${lrm}";}`,
+    `[data-run-around-bidi="true"][data-run-around-dir="rtl"]::before,[data-run-around-bidi="true"][data-run-around-dir="rtl"]::after{content:"${rlm}";}`,
+    `[data-run-around-bidi="true"][data-run-around-dir="ltr"]::before,[data-run-around-bidi="true"][data-run-around-dir="ltr"]::after{content:"${lrm}";}`,
+  ].join("");
+  doc.head.appendChild(style);
+}
+
 function widgetElement(widget: PlannedWidget): HTMLElement {
   if (widget.kind === "break") {
     const rule = document.createElement("br");
@@ -101,7 +118,16 @@ function widgetElement(widget: PlannedWidget): HTMLElement {
   const width = widget.side === -3 || widget.side === -4 || widget.side === -1.5 ? widget.size : widget.size > 2 ? widget.size - 1 : widget.size;
   // Isolate the hole so the RTL line keeps a run on each side of it.
   span.style.cssText = `display:inline-block;width:${width}px;height:0;font-size:0;line-height:0;vertical-align:baseline;unicode-bidi:isolate;direction:ltr;pointer-events:none;`;
-  return span;
+  if (widget.side === -3) return span;
+  ensureEditorRunAroundBidiGuardStyle(typeof document !== "undefined" ? document : null);
+  const guard = document.createElement("span");
+  guard.setAttribute("aria-hidden", "true");
+  guard.setAttribute("contenteditable", "false");
+  guard.setAttribute("data-run-around-bidi", "true");
+  guard.setAttribute("data-run-around-dir", widget.dir ?? "rtl");
+  guard.style.cssText = "display:inline;pointer-events:none;";
+  guard.appendChild(span);
+  return guard;
 }
 
 function decorationsFor(
@@ -165,6 +191,7 @@ class RunAroundView {
   private fonts: FontFaceSet | null = null;
 
   constructor(private view: EditorView) {
+    ensureEditorRunAroundBidiGuardStyle(view.dom.ownerDocument);
     this.attachFontListeners();
     this.schedule();
   }
@@ -415,7 +442,8 @@ class RunAroundView {
           ? { left, right: right - indent }
           : { left: left + indent, right };
       }, exclusions, rtl ? "rtl" : "ltr", flow);
-      widgets.push(...planned);
+      const dir: "rtl" | "ltr" = rtl ? "rtl" : "ltr";
+      widgets.push(...planned.map(w => ({ ...w, dir })));
       if ((alignName === "justify" || alignName === "justify-all") && planned.length) justifyBlocks.push({ pos, size: node.nodeSize });
       for (const seg of flow.segments) {
         const from = glyphs[seg.from]?.pos;
@@ -495,7 +523,7 @@ function firstFamily(signature: string): string {
 }
 
 function elementFontSignature(el: Element | null, fallback: CSSStyleDeclaration): string {
-  if (!el) return fontSignature(fallback);
+  if (!el || el.closest("[data-run-around-bidi], [data-run-around-gap], [data-run-around-break], [data-run-around-skip]")) return fontSignature(fallback);
   const computed = getComputedStyle(el);
   // ProseMirror merges inline decorations (e.g. LatinScriptRuns font-family/size)
   // onto the same span as data-run-around-segment. Keep the element's font
@@ -519,7 +547,7 @@ function fontSignature(style: CSSStyleDeclaration, letterSpacing = style.letterS
 function fontAt(view: EditorView, pos: number, fallback: CSSStyleDeclaration, seen: Map<Element, string>): string {
   let el: Element | null = null;
   try {
-    const found = view.domAtPos(pos);
+    const found = view.domAtPos(pos, 1);
     const node = found.node;
     el = node.nodeType === Node.TEXT_NODE ? node.parentElement : node instanceof Element ? node : null;
   } catch {
@@ -597,8 +625,30 @@ function pushShapedWords(glyphs: Glyph[], source: HTMLElement, pieces: readonly 
         startCaret.collapse(true);
         const endCaret = range.cloneRange();
         endCaret.collapse(false);
-        let width = Math.abs(endCaret.getBoundingClientRect().left - startCaret.getBoundingClientRect().left);
-        if (!(width > 0)) width = shapedWidth([...range.getClientRects()]);
+        const slice = joined.slice(offset, end);
+        const blank = !slice.trim();
+        const rects = [...range.getClientRects()];
+        const ink = shapedWidth(rects);
+        let minLeft = Number.POSITIVE_INFINITY;
+        let maxRight = Number.NEGATIVE_INFINITY;
+        for (const rect of rects) {
+          if (rect.width <= 0) continue;
+          minLeft = Math.min(minLeft, rect.left);
+          maxRight = Math.max(maxRight, rect.right);
+        }
+        const startLeft = startCaret.getBoundingClientRect().left;
+        const endLeft = endCaret.getBoundingClientRect().left;
+        const advance = Math.abs(endLeft - startLeft);
+        // At RTL/LTR bidi boundaries, collapsed carets can jump across the entire
+        // opposite-direction run. Allow ±6px Nastaliq cursive overhang, and cap
+        // zero-width space advance so bidi-boundary spaces never inflate.
+        const maxSpaceAdvance = Math.max(12, parseFloat(style.fontSize) || 16);
+        const caretOnToken = ink > 0
+          && startLeft >= minLeft - 6 && startLeft <= maxRight + 6
+          && endLeft >= minLeft - 6 && endLeft <= maxRight + 6;
+        const width = blank
+          ? (advance > 0 && advance <= maxSpaceAdvance ? advance : ink)
+          : (advance > 0 && caretOnToken ? advance : ink);
         widths.push(width);
         offset = end;
       }
