@@ -831,7 +831,7 @@ describe("Object Run Around toolbar & dialog integration", () => {
   it("keeps Object Run Around disabled for lines, rotated boxes, locked boxes, and Picture Tool creation mode", () => {
     const unsupportedCases: StudioFrame[] = [
       makeShapeFrame({ id: "shp-line", kind: "line" }),
-      makePictureFrame({ id: "rot-rect", kind: "picture-rect", angle1Deg: 15 }),
+      makePictureFrame({ id: "rot-ellipse", kind: "picture-ellipse", angle1Deg: 15 }),
       makePictureFrame({ id: "locked-rect", kind: "picture-rect", locked: true }),
     ];
     render(<Harness initialFrames={unsupportedCases} mode="object" />);
@@ -926,7 +926,7 @@ describe("Object Run Around toolbar & dialog integration", () => {
     fireEvent.click(within(dialog).getByRole("button", { name: "OK" }));
     expect(readFramesFromHarness()[0]).toMatchObject({ kind: "picture-ellipse", runAround: true });
 
-    // Rotating a rectangular box with active Run Around clears Run Around
+    // Rotating a rectangular box preserves active Run Around; rotating an ellipse clears it
     cleanup();
     const rotPic = makePictureFrame({ id: "rot-fmt", kind: "picture-rect", angle1Deg: 0, runAround: true });
     render(<Harness initialFrames={[rotPic]} mode="object" />);
@@ -936,9 +936,9 @@ describe("Object Run Around toolbar & dialog integration", () => {
     expect(runAroundCheckbox.checked).toBe(true);
 
     fireEvent.change(within(dialog).getByLabelText("Angle1"), { target: { value: "15" } });
-    expect(runAroundCheckbox.disabled).toBe(true);
-    expect(runAroundCheckbox.checked).toBe(false);
+    expect(runAroundCheckbox.disabled).toBe(false);
+    expect(runAroundCheckbox.checked).toBe(true);
     fireEvent.click(within(dialog).getByRole("button", { name: "OK" }));
-    expect(readFramesFromHarness()[0]).toMatchObject({ kind: "picture-rect", angle1Deg: 15, runAround: false });
+    expect(readFramesFromHarness()[0]).toMatchObject({ kind: "picture-rect", angle1Deg: 15, runAround: true });
   });
 });

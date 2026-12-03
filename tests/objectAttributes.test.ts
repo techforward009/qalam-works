@@ -128,15 +128,15 @@ describe("Run Around eligibility and transitions", () => {
 
   it.each([
     { kind: "line", angle1Deg: 0 },
-    { kind: "picture-rect", angle1Deg: 15 },
-    { kind: "text", angle1Deg: -5 },
-    { kind: "rect", angle1Deg: 10 },
+    { kind: "picture-ellipse", angle1Deg: 15 },
+    { kind: "ellipse", angle1Deg: -5 },
+    { kind: "round-rect", angle1Deg: 10 },
   ] as const)("rejects enabling Run Around on unsupported shape $kind at angle $angle1Deg", ({ kind, angle1Deg }) => {
     const target: StudioFrame = { ...frame, kind, angle1Deg };
     expect(applyObjectGeometry(target, { runAround: true })).toBeNull();
   });
 
-  it("preserves Run Around when a rectangle becomes curved, and clears it when rotated", () => {
+  it("preserves Run Around when a rectangle is rotated or becomes an unrotated curve, and clears it when an ellipse is rotated", () => {
     const wrapping: StudioFrame = { ...frame, kind: "picture-rect", angle1Deg: 0, runAround: true };
     const asEllipse = applyObjectGeometry(wrapping, { kind: "picture-ellipse" });
     expect(asEllipse).toMatchObject({ kind: "picture-ellipse", runAround: true });
@@ -144,7 +144,10 @@ describe("Run Around eligibility and transitions", () => {
     const asRounded = applyObjectGeometry(wrapping, { kind: "picture-round-rect" });
     expect(asRounded).toMatchObject({ kind: "picture-round-rect", runAround: true });
 
-    const asRotated = applyObjectGeometry(wrapping, { angle1Deg: 15 });
-    expect(asRotated).toMatchObject({ kind: "picture-rect", angle1Deg: 15, runAround: false });
+    const asRotatedRect = applyObjectGeometry(wrapping, { angle1Deg: 15 });
+    expect(asRotatedRect).toMatchObject({ kind: "picture-rect", angle1Deg: 15, runAround: true });
+
+    const asRotatedEllipse = applyObjectGeometry(asEllipse!, { angle1Deg: 15 });
+    expect(asRotatedEllipse).toMatchObject({ kind: "picture-ellipse", angle1Deg: 15, runAround: false });
   });
 });

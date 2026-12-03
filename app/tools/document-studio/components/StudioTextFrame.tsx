@@ -84,7 +84,7 @@ export function StudioTextFrame({ frameId, historyBridge, text, singleLine = fal
   const borderCss = cssBorderStyle === "none"
     ? "none"
     : `${borderWidthMm !== undefined ? `${borderWidthMm}mm` : "1px"} ${cssBorderStyle} ${borderColor ?? "#000"}`;
-  const wrapKey = wrapExclusions?.map(ex => `${ex.left.toFixed(1)},${ex.top.toFixed(1)},${ex.right.toFixed(1)},${ex.bottom.toFixed(1)},${ex.wrapSide ?? ""},${ex.shape ?? ""},${ex.radius?.toFixed(1) ?? ""}`).join(";") ?? "";
+  const wrapKey = wrapExclusions?.map(ex => `${ex.left.toFixed(1)},${ex.top.toFixed(1)},${ex.right.toFixed(1)},${ex.bottom.toFixed(1)},${ex.wrapSide ?? ""},${ex.shape ?? ""},${ex.radius?.toFixed(1) ?? ""},${ex.polygon ? ex.polygon.map(([px, py]) => `${px.toFixed(1)}:${py.toFixed(1)}`).join(",") : ""}`).join(";") ?? "";
   useLayoutEffect(() => {
     const host = visible.current;
     if (!host || singleLine) return;
