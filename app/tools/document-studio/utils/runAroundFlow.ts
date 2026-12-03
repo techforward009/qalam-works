@@ -1504,11 +1504,13 @@ function runAroundEngineFactory() {
     const rootBox = root.getBoundingClientRect();
     // Convert viewport-scaled getBoundingClientRect() deltas back to unscaled
     // local CSS pixels so zoomed editors match 100% Print/PDF coordinates.
+    // Use exact float borderBoxSize() for both border-box and content-box roots
+    // (avoiding integer root.offsetWidth rounding drift on unscaled Print/PDF stories).
     const rootStyle = getComputedStyle(root);
-    const cssWidth = rootStyle.boxSizing === "border-box" ? parseFloat(rootStyle.width) : 0;
-    const unscaledWidth = Number.isFinite(cssWidth) && cssWidth > 0 ? cssWidth : root.offsetWidth;
+    const exactBorderWidth = borderBoxSize(root, rootStyle).width;
+    const unscaledWidth = Number.isFinite(exactBorderWidth) && exactBorderWidth > 0 ? exactBorderWidth : root.offsetWidth;
     const rawScale = unscaledWidth > 0 && rootBox.width > 0 ? rootBox.width / unscaledWidth : 1;
-    const scale = Number.isFinite(rawScale) && rawScale > 0.01 ? rawScale : 1;
+    const scale = Number.isFinite(rawScale) && rawScale > 0.01 ? (Math.abs(rawScale - 1) < 0.002 ? 1 : rawScale) : 1;
     // When a host floating text frame (or its ancestor) is rotated, viewport
     // getBoundingClientRect() returns rotated AABBs. Recover exact untransformed
     // host-local border-box coordinates by inverting the accumulated 2x2 CSS
