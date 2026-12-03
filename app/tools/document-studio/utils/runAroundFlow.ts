@@ -10,6 +10,8 @@ export interface RunAroundRect {
   /** Optional curved exclusion contour; units follow the bounds. */
   shape?: "ellipse" | "round-rect";
   radius?: number;
+  /** Optional rotated convex quadrilateral vertices `[x, y]` in the same coordinate space as the bounds. */
+  polygon?: ReadonlyArray<readonly [number, number]>;
   /** Which side(s) of the object text may use. Absent means both. */
   wrapSide?: RunAroundSideMode;
   /** Original contour bounds retained when the usable text area clips the box. */
@@ -80,19 +82,65 @@ function finite(value: number): boolean {
   return typeof value === "number" && Number.isFinite(value);
 }
 
-/** Supports unrotated rectangular, elliptical and rounded-rectangle objects, plus Text Boxes. */
-export function isRunAroundBox(frame: Pick<RunAroundBox, "kind" | "textShape" | "angle1Deg">): boolean {
-  if (frame.angle1Deg !== undefined && Math.abs(frame.angle1Deg) > 1e-9) return false;
-  if (frame.kind === "line") return false;
-  if (frame.kind === "text") return frame.textShape !== "ellipse";
-  return ["rect", "picture-rect", "ellipse", "picture-ellipse", "round-rect", "picture-round-rect"].includes(frame.kind);
+function hasNonZeroRotation(angle1Deg?: number): boolean {
+  if (angle1Deg === undefined || !finite(angle1Deg)) return false;
+  const mod = ((angle1Deg % 360) + 360) % 360;
+  return mod > 1e-9 && 360 - mod > 1e-9;
 }
 
-/** Legacy rectangular-only predicate retained for callers that require a rectangle. */
+/** Supports unrotated rectangular, elliptical and rounded-rectangle objects, plus rotated rectangular objects and Text Boxes. */
+export function isRunAroundBox(frame: Pick<RunAroundBox, "kind" | "textShape" | "angle1Deg">): boolean {
+  if (frame.kind === "line") return false;
+  const rotated = hasNonZeroRotation(frame.angle1Deg);
+  if (frame.kind === "text") return frame.textShape !== "ellipse";
+  if (frame.kind === "rect" || frame.kind === "picture-rect") return true;
+  if (rotated) return false;
+  return ["ellipse", "picture-ellipse", "round-rect", "picture-round-rect"].includes(frame.kind);
+}
+
+/** Rectangular-only predicate (supports both unrotated and rotated rectangular boxes). */
 export function isRectangularRunAroundBox(frame: Pick<RunAroundBox, "kind" | "textShape" | "angle1Deg">): boolean {
-  if (frame.angle1Deg !== undefined && Math.abs(frame.angle1Deg) > 1e-9) return false;
   if (frame.kind === "text") return frame.textShape !== "ellipse";
   return frame.kind === "rect" || frame.kind === "picture-rect";
+}
+
+const rotatedExclusionCache = new Map<string, {
+  left: number;
+  right: number;
+  top: number;
+  bottom: number;
+  polygon: ReadonlyArray<readonly [number, number]>;
+}>();
+
+/**
+ * Computes the 4 transformed corners of a rectangular frame expanded by its
+ * Run Around clearances, rotated around the frame's unrotated border-box center
+ * (`transform-origin: 50% 50%`) using CSS `rotate(-angle1Deg)` (positive angles
+ * rotate counter-clockwise in Y-down page coordinates).
+ */
+export function rotatedRectPolygonMm(
+  frame: Pick<RunAroundBox, "xMm" | "yMm" | "wMm" | "hMm" | "angle1Deg" | "runAroundLeftMm" | "runAroundRightMm" | "runAroundTopMm" | "runAroundBottomMm">,
+): ReadonlyArray<readonly [number, number]> {
+  const clearance = resolvedRunAroundClearance(frame);
+  const cx = frame.xMm + frame.wMm / 2;
+  const cy = frame.yMm + frame.hMm / 2;
+  const xMin = -frame.wMm / 2 - clearance.leftMm;
+  const xMax = frame.wMm / 2 + clearance.rightMm;
+  const yMin = -frame.hMm / 2 - clearance.topMm;
+  const yMax = frame.hMm / 2 + clearance.bottomMm;
+  const rad = (-(frame.angle1Deg ?? 0) * Math.PI) / 180;
+  const cos = Math.cos(rad);
+  const sin = Math.sin(rad);
+  const corners: Array<readonly [number, number]> = [
+    [xMin, yMin],
+    [xMax, yMin],
+    [xMax, yMax],
+    [xMin, yMax],
+  ];
+  return corners.map(([dx, dy]) => [
+    cx + dx * cos - dy * sin,
+    cy + dx * sin + dy * cos,
+  ] as const);
 }
 
 /** Box expanded by its clearances, in page millimetres. */
@@ -101,6 +149,36 @@ export function runAroundExclusionMm(frame: RunAroundBox): (RunAroundRect & { pa
   if (![frame.page, frame.xMm, frame.yMm, frame.wMm, frame.hMm].every(finite)) return null;
   if (!(frame.wMm > 0) || !(frame.hMm > 0)) return null;
   const clearance = resolvedRunAroundClearance(frame);
+  const wrapSide = resolvedRunAroundSide(frame.runAroundSide);
+  if (hasNonZeroRotation(frame.angle1Deg)) {
+    const cacheKey = `${frame.xMm},${frame.yMm},${frame.wMm},${frame.hMm},${frame.angle1Deg},${clearance.leftMm},${clearance.rightMm},${clearance.topMm},${clearance.bottomMm}`;
+    let cached = rotatedExclusionCache.get(cacheKey);
+    if (!cached) {
+      const polygon = rotatedRectPolygonMm(frame);
+      let left = Number.POSITIVE_INFINITY;
+      let right = Number.NEGATIVE_INFINITY;
+      let top = Number.POSITIVE_INFINITY;
+      let bottom = Number.NEGATIVE_INFINITY;
+      for (const [x, y] of polygon) {
+        if (x < left) left = x;
+        if (x > right) right = x;
+        if (y < top) top = y;
+        if (y > bottom) bottom = y;
+      }
+      cached = { left, right, top, bottom, polygon };
+      if (rotatedExclusionCache.size > 256) rotatedExclusionCache.clear();
+      rotatedExclusionCache.set(cacheKey, cached);
+    }
+    return {
+      page: frame.page,
+      left: cached.left,
+      right: cached.right,
+      top: cached.top,
+      bottom: cached.bottom,
+      polygon: cached.polygon,
+      ...(wrapSide !== "both" ? { wrapSide } : {}),
+    };
+  }
   const left = frame.xMm - clearance.leftMm;
   const right = frame.xMm + frame.wMm + clearance.rightMm;
   const top = frame.yMm - clearance.topMm;
@@ -121,7 +199,7 @@ export function runAroundExclusionMm(frame: RunAroundBox): (RunAroundRect & { pa
     page: frame.page, left, right, top, bottom,
     ...(shape ? { shape } : {}),
     ...(radius !== undefined ? { radius } : {}),
-    ...(resolvedRunAroundSide(frame.runAroundSide) !== "both" ? { wrapSide: resolvedRunAroundSide(frame.runAroundSide) } : {}),
+    ...(wrapSide !== "both" ? { wrapSide } : {}),
   };
 }
 
@@ -136,6 +214,7 @@ export function runAroundExclusionPx(frame: RunAroundBox, pageStridePx: number):
     right: px(mm.right),
     top: origin + px(mm.top),
     bottom: origin + px(mm.bottom),
+    ...(mm.polygon ? { polygon: mm.polygon.map(([x, y]) => [px(x), origin + px(y)] as const) } : {}),
     ...(mm.shape ? { shape: mm.shape, contourTop: origin + px(mm.top), contourBottom: origin + px(mm.bottom) } : {}),
     ...(mm.radius !== undefined ? { radius: px(mm.radius) } : {}),
     ...(mm.wrapSide ? { wrapSide: mm.wrapSide } : {}),
@@ -169,6 +248,7 @@ export function runAroundContentExclusionPx(
     right: mm.right * PX_PER_MM - leftMarginPx,
     top,
     bottom,
+    ...(mm.polygon ? { polygon: mm.polygon.map(([x, y]) => [x * PX_PER_MM - leftMarginPx, pageStart + y * PX_PER_MM - topMarginPx] as const) } : {}),
     ...(mm.shape ? { shape: mm.shape, contourTop, contourBottom } : {}),
     ...(mm.radius !== undefined ? { radius: mm.radius * PX_PER_MM } : {}),
     ...(mm.wrapSide ? { wrapSide: mm.wrapSide } : {}),
@@ -203,6 +283,7 @@ export function runAroundFrameExclusionsPx(
       right,
       top,
       bottom,
+      ...(mm.polygon ? { polygon: mm.polygon.map(([x, y]) => [(x - targetFrame.xMm) * PX_PER_MM, (y - targetFrame.yMm) * PX_PER_MM] as const) } : {}),
       ...(mm.shape ? { shape: mm.shape, contourTop: top, contourBottom: bottom } : {}),
       ...(mm.radius !== undefined ? { radius: mm.radius * PX_PER_MM } : {}),
       ...(mm.wrapSide ? { wrapSide: mm.wrapSide } : {}),
@@ -357,6 +438,41 @@ function runAroundEngineFactory() {
     return cursor;
   }
 
+  /**
+   * Exact horizontal span `[minX, maxX]` of a convex polygon intersected with
+   * the horizontal collision band `[bandTop, bandBottom]`.
+   */
+  function polygonHorizontalSpanInBand(
+    polygon: ReadonlyArray<readonly [number, number]>,
+    bandTop: number,
+    bandBottom: number,
+  ): [number, number] | null {
+    if (!polygon.length || !(bandBottom > bandTop)) return null;
+    let minX = Number.POSITIVE_INFINITY;
+    let maxX = Number.NEGATIVE_INFINITY;
+    const n = polygon.length;
+    for (let i = 0; i < n; i += 1) {
+      const [x1, y1] = polygon[i];
+      const [x2, y2] = polygon[(i + 1) % n];
+      if (y1 >= bandTop - 1e-6 && y1 <= bandBottom + 1e-6) {
+        if (x1 < minX) minX = x1;
+        if (x1 > maxX) maxX = x1;
+      }
+      const dy = y2 - y1;
+      if (Math.abs(dy) <= 1e-9) continue;
+      for (const yCut of [bandTop, bandBottom]) {
+        if ((y1 < yCut && y2 > yCut) || (y2 < yCut && y1 > yCut)) {
+          const t = (yCut - y1) / dy;
+          const x = x1 + t * (x2 - x1);
+          if (x < minX) minX = x;
+          if (x > maxX) maxX = x;
+        }
+      }
+    }
+    if (!(maxX > minX + 1e-6)) return null;
+    return [minX, maxX];
+  }
+
   function exclusionIntervalForLine(line: RunAroundRect, exclusion: RunAroundRect): [number, number] | null {
     const shapeTop = exclusion.contourTop ?? exclusion.top;
     const shapeBottom = exclusion.contourBottom ?? exclusion.bottom;
@@ -365,7 +481,12 @@ function runAroundEngineFactory() {
     if (!(bandBottom > bandTop)) return null;
     let left = exclusion.left;
     let right = exclusion.right;
-    if (exclusion.shape === "ellipse") {
+    if (exclusion.polygon && exclusion.polygon.length >= 3) {
+      const span = polygonHorizontalSpanInBand(exclusion.polygon, bandTop, bandBottom);
+      if (!span) return null;
+      left = span[0];
+      right = span[1];
+    } else if (exclusion.shape === "ellipse") {
       const rx = (exclusion.right - exclusion.left) / 2;
       const ry = (shapeBottom - shapeTop) / 2;
       if (!(rx > 0) || !(ry > 0)) return null;
@@ -1402,6 +1523,7 @@ function runAroundEngineFactory() {
     ["isClusterExtender"]: isClusterExtender,
     ["graphemeEnd"]: graphemeEnd,
     ["wordEnd"]: wordEnd,
+    ["polygonHorizontalSpanInBand"]: polygonHorizontalSpanInBand,
     ["splitLineAroundExclusions"]: splitLineAroundExclusions,
     ["runAroundSkipBottom"]: runAroundSkipBottom,
     ["layoutLineAroundExclusions"]: layoutLineAroundExclusions,
@@ -1424,6 +1546,11 @@ export const segmentSide: (left: number, right: number, blocked: Array<[number, 
 export const isClusterExtender: (code: number) => boolean = runAroundEngine.isClusterExtender;
 export const graphemeEnd: (text: string, index: number) => number = runAroundEngine.graphemeEnd;
 export const wordEnd: (text: string, index: number) => number = runAroundEngine.wordEnd;
+export const polygonHorizontalSpanInBand: (
+  polygon: ReadonlyArray<readonly [number, number]>,
+  bandTop: number,
+  bandBottom: number,
+) => [number, number] | null = runAroundEngine.polygonHorizontalSpanInBand;
 export const splitLineAroundExclusions: (line: RunAroundRect, exclusions: readonly RunAroundRect[], minWidth?: number) => SplitLine = runAroundEngine.splitLineAroundExclusions;
 export const runAroundSkipBottom: (line: RunAroundRect, exclusions: readonly RunAroundRect[], minWidth?: number) => number = runAroundEngine.runAroundSkipBottom;
 export const layoutLineAroundExclusions: (
