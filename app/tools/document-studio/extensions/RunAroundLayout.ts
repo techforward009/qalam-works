@@ -321,7 +321,8 @@ class RunAroundView {
       const contentRight = toPageX(bounds.right) - padRight - borderRight;
       const blockTop = toPageY(bounds.top);
       const blockBottom = toPageY(bounds.bottom);
-      if (!(contentRight > contentLeft) || !exclusions.some(exclusion => exclusion.top < blockBottom && exclusion.bottom > blockTop && exclusion.left < contentRight && exclusion.right > contentLeft)) return false;
+      const coarseOverhang = Math.max(0, parseFloat(style.fontSize) || 16);
+      if (!(contentRight > contentLeft) || !exclusions.some(exclusion => exclusion.top < blockBottom + coarseOverhang && exclusion.bottom > blockTop - coarseOverhang && exclusion.left < contentRight && exclusion.right > contentLeft)) return false;
       const contentStart = pos + 1;
       const contentEnd = pos + node.nodeSize - 1;
       const sampleAt = Math.min(contentStart, Math.max(contentStart, contentEnd - 1));
@@ -417,10 +418,13 @@ class RunAroundView {
             };
           })
         : pagelessImageFloats;
+      const verticalOverhang = painted > lineHeight + 0.5 ? (painted - lineHeight) / 2 : 0;
+      if (!exclusions.some(exclusion => exclusion.top < blockBottom + verticalOverhang && exclusion.bottom > blockTop - verticalOverhang && exclusion.left < contentRight && exclusion.right > contentLeft)) return false;
       const flow = {
         pages,
         align: alignName,
         skipByLeading: composition?.skipByLeading === true,
+        verticalOverhang,
         segments: [] as Array<{ from: number; to: number; width: number; wordSpacing: number; edge: "left" | "right" }>,
       };
       const planned = planRunAroundWidgets(glyphs, overlapTop, lineHeight, (firstLine, lineTop, lineBottom) => {

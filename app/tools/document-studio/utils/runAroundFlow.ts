@@ -222,6 +222,8 @@ interface FlowPlan {
   skipByLeading?: boolean;
   /** When true, CSS white-space preserves trailing spaces before inline-block gaps (e.g. pre-wrap). */
   preserveSpaces?: boolean;
+  /** Vertical glyph overhang beyond the CSS line box (`max(0, (painted - lineHeight) / 2)`), used only for collision testing so line pitch never drifts. */
+  verticalOverhang?: number;
   /** When present, justified segments become fixed boxes and the hole stays put. */
   segments?: Array<{ from: number; to: number; width: number; wordSpacing: number; edge: "left" | "right" }>;
 }
@@ -826,6 +828,7 @@ function runAroundEngineFactory() {
       return widgets;
     }
     const lowest = exclusions.reduce((max, exclusion) => Math.max(max, exclusion.bottom), Number.NEGATIVE_INFINITY);
+    const overhang = flow?.verticalOverhang && flow.verticalOverhang > 0 ? flow.verticalOverhang : 0;
     let index = 0;
     let y = overlapTop;
     let first = true;
@@ -835,11 +838,11 @@ function runAroundEngineFactory() {
       if (snapped > y + 0.5) y = snapped;
       const edge = edges(first, y, y + lineHeight);
       first = false;
-      const line = { left: edge.left, right: edge.right, top: y, bottom: y + lineHeight };
+      const line = { left: edge.left, right: edge.right, top: y - overhang, bottom: y + lineHeight + overhang };
       const split = splitLineAroundExclusions(line, exclusions, RUN_AROUND_MIN_SEGMENT_PX);
       const hits = split.skip || split.segments.some(segment => segment.side !== "full");
       if (!hits) {
-        if (!(y + lineHeight < lowest - 0.5)) break;
+        if (!(y - overhang < lowest - 0.5)) break;
         const plain = layoutLineAroundExclusions(line, widths, [], 0, index, direction);
         if (plain.next === index) break;
         index = plain.next;
@@ -1150,7 +1153,8 @@ function runAroundEngineFactory() {
           if (nextEndPage > endPage) reachBottom += (nextEndPage - endPage) * lineHeight;
         }
       }
-      if (!exclusions.some(exclusion => exclusion.top < reachBottom && exclusion.bottom > blockTop && exclusion.left < contentRight && exclusion.right > contentLeft)) {
+      const coarseOverhang = Math.max(0, fallbackLineHeight);
+      if (!exclusions.some(exclusion => exclusion.top < reachBottom + coarseOverhang && exclusion.bottom > blockTop - coarseOverhang && exclusion.left < contentRight && exclusion.right > contentLeft)) {
         lastBottomVirtual = Math.max(lastBottomVirtual, blockBottom);
         continue;
       }
@@ -1215,10 +1219,11 @@ function runAroundEngineFactory() {
           copies.push(span.firstChild as Text);
         }
         document.body.appendChild(probe);
-        if (!(painted > 0)) {
+        for (const node of run) {
+          if (!node.data.trim()) continue;
           const sample = document.createRange();
-          sample.setStart(run[0], 0);
-          sample.setEnd(run[0], Math.min(1, run[0].data.length));
+          sample.setStart(node, 0);
+          sample.setEnd(node, Math.min(1, node.data.length));
           for (const rect of sample.getClientRects()) painted = Math.max(painted, rect.height / scale);
         }
         for (let offset = 0; offset < joined.length && glyphs.length < 8000;) {
@@ -1270,7 +1275,16 @@ function runAroundEngineFactory() {
         probe.remove();
       }
       lineHeight = resolveRunAroundLinePitch(cssLineHeight, painted, fallbackLineHeight);
-      if (!glyphs.length) {
+      const verticalOverhang = painted > lineHeight + 0.5 ? (painted - lineHeight) / 2 : 0;
+      if (
+        !glyphs.length
+        || !exclusions.some(exclusion =>
+          exclusion.top < reachBottom + verticalOverhang
+          && exclusion.bottom > blockTop - verticalOverhang
+          && exclusion.left < contentRight
+          && exclusion.right > contentLeft,
+        )
+      ) {
         lastBottomVirtual = Math.max(lastBottomVirtual, blockBottom);
         continue;
       }
@@ -1297,6 +1311,7 @@ function runAroundEngineFactory() {
         align: alignName,
         skipByLeading,
         preserveSpaces,
+        verticalOverhang,
         segments: justifySegments,
       };
       const planned = planRunAroundWidgets(
