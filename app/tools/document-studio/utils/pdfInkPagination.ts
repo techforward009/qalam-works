@@ -1,3 +1,4 @@
+import { inflateSync } from "node:zlib";
 import { firstLinePaintShift, topEdgeInkShift } from "./firstLinePaint";
 import { filterPrintableFrames } from "./printableFrames";
 import { runAroundBrowserProgram } from "../extensions/RunAroundLayout";
@@ -5,6 +6,154 @@ import { runAroundContentExclusionPx, type RunAroundBox, type RunAroundRect } fr
 import type { Page } from "puppeteer-core";
 export const PDF_TABLE_SELECTOR = "table.qalam-document-table,table[data-pdf-table]";
 export const isPdfTableBlock = (tagName: string) => tagName.toUpperCase() === "TABLE";
+
+export interface DecodedPngPixels {
+  width: number;
+  height: number;
+  bpp: 3 | 4;
+  data: Uint8Array;
+}
+
+const PNG_MAGIC = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a] as const;
+
+/**
+ * Decodes an uncompressed-metadata RGB/RGBA 8-bit PNG directly in Node.js so
+ * strip ink scanning avoids base64 IPC and Chromium Canvas GC pauses.
+ */
+export function decodePngPixels(buf: Uint8Array): DecodedPngPixels | null {
+  if (buf.length < 33) return null;
+  for (let i = 0; i < PNG_MAGIC.length; i += 1) {
+    if (buf[i] !== PNG_MAGIC[i]) return null;
+  }
+  try {
+    const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+    let pos = 8;
+    let width = 0;
+    let height = 0;
+    let bitDepth = 0;
+    let colorType = 0;
+    let compression = -1;
+    let filterMethod = -1;
+    let interlace = -1;
+    let sawIhdr = false;
+    const idats: Uint8Array[] = [];
+    while (pos + 12 <= buf.length) {
+      const len = view.getUint32(pos);
+      const dataStart = pos + 8;
+      if (dataStart + len + 4 > buf.length) return null;
+      const type = String.fromCharCode(buf[pos + 4], buf[pos + 5], buf[pos + 6], buf[pos + 7]);
+      if (type === "IHDR") {
+        if (len < 13) return null;
+        width = view.getUint32(dataStart);
+        height = view.getUint32(dataStart + 4);
+        bitDepth = buf[dataStart + 8];
+        colorType = buf[dataStart + 9];
+        compression = buf[dataStart + 10];
+        filterMethod = buf[dataStart + 11];
+        interlace = buf[dataStart + 12];
+        sawIhdr = true;
+      } else if (type === "IDAT") {
+        idats.push(buf.subarray(dataStart, dataStart + len));
+      } else if (type === "IEND") {
+        break;
+      }
+      pos = dataStart + len + 4;
+    }
+    if (
+      !sawIhdr ||
+      width <= 0 ||
+      height <= 0 ||
+      bitDepth !== 8 ||
+      (colorType !== 2 && colorType !== 6) ||
+      compression !== 0 ||
+      filterMethod !== 0 ||
+      interlace !== 0 ||
+      !idats.length
+    ) {
+      return null;
+    }
+    const bpp: 3 | 4 = colorType === 6 ? 4 : 3;
+    const stride = width * bpp;
+    const raw = inflateSync(Buffer.concat(idats));
+    if (raw.length < height * (stride + 1)) return null;
+    const out = new Uint8Array(height * stride);
+    for (let y = 0; y < height; y += 1) {
+      const srcOff = y * (stride + 1);
+      const filter = raw[srcOff];
+      const rowOff = y * stride;
+      const prevOff = (y - 1) * stride;
+      if (filter === 0) {
+        out.set(raw.subarray(srcOff + 1, srcOff + 1 + stride), rowOff);
+      } else if (filter === 1) {
+        for (let i = 0; i < stride; i += 1) {
+          out[rowOff + i] = (raw[srcOff + 1 + i] + (i >= bpp ? out[rowOff + i - bpp] : 0)) & 0xff;
+        }
+      } else if (filter === 2) {
+        for (let i = 0; i < stride; i += 1) {
+          out[rowOff + i] = (raw[srcOff + 1 + i] + (y > 0 ? out[prevOff + i] : 0)) & 0xff;
+        }
+      } else if (filter === 3) {
+        for (let i = 0; i < stride; i += 1) {
+          const a = i >= bpp ? out[rowOff + i - bpp] : 0;
+          const b = y > 0 ? out[prevOff + i] : 0;
+          out[rowOff + i] = (raw[srcOff + 1 + i] + ((a + b) >> 1)) & 0xff;
+        }
+      } else if (filter === 4) {
+        for (let i = 0; i < stride; i += 1) {
+          const a = i >= bpp ? out[rowOff + i - bpp] : 0;
+          const b = y > 0 ? out[prevOff + i] : 0;
+          const c = i >= bpp && y > 0 ? out[prevOff + i - bpp] : 0;
+          const p = a + b - c;
+          const pa = Math.abs(p - a);
+          const pb = Math.abs(p - b);
+          const pc = Math.abs(p - c);
+          const pr = pa <= pb && pa <= pc ? a : pb <= pc ? b : c;
+          out[rowOff + i] = (raw[srcOff + 1 + i] + pr) & 0xff;
+        }
+      } else {
+        return null;
+      }
+    }
+    return { width, height, bpp, data: out };
+  } catch {
+    return null;
+  }
+}
+
+export function scanStripInkBounds(
+  decoded: DecodedPngPixels,
+  top: number,
+  h: number,
+  stripLines: ReadonlyArray<{ index: number; frameTop: number; frameBottom: number }>,
+): Array<{ index: number; min: number | null; max: number | null; left: number | null; right: number | null }> {
+  const { width: canvasWidth, height: canvasHeight, bpp, data } = decoded;
+  const scale = canvasHeight / h;
+  const u32 = bpp === 4 && (data.byteOffset & 3) === 0
+    ? new Uint32Array(data.buffer, data.byteOffset, data.byteLength >> 2)
+    : null;
+  return stripLines.map(line => {
+    const yStart = Math.max(0, Math.floor((line.frameTop - top) * scale));
+    const yEnd = Math.min(canvasHeight, Math.ceil((line.frameBottom - top) * scale));
+    let minY = -1, maxY = -1, minX = canvasWidth, maxX = -1;
+    for (let y = yStart; y < yEnd; y += 1) {
+      const rowOffset = y * canvasWidth;
+      for (let x = 0; x < canvasWidth; x += 1) {
+        const idx = rowOffset + x;
+        if (u32 && u32[idx] === 0xffffffff) continue;
+        const at = u32 ? idx << 2 : idx * bpp;
+        if (data[at] < 250 || data[at + 1] < 250 || data[at + 2] < 250) {
+          if (minY === -1) minY = y;
+          maxY = y;
+          if (x < minX) minX = x;
+          if (x > maxX) maxX = x;
+        }
+      }
+    }
+    return minY === -1
+      ? { index: line.index, min: null, max: null, left: null, right: null }
+      : { index: line.index, min: top + minY / scale, max: top + (maxY + 1) / scale, left: minX / scale, right: (maxX + 1) / scale };
+  });
+}
 
 
 export interface InkLine {
@@ -175,25 +324,30 @@ export function placeInkLines(lines: InkLine[], height: number): InkPlacement[] 
 export async function collectInkLines(limits = { visualLines: 300, stagingHeight: 40_000 }): Promise<InkLine[]> {
   await document.fonts.ready;
   const context = document.createElement("canvas").getContext("2d")!;
+  const sharedRange = document.createRange();
   const textNodes = (root: Node): Text[] => {
     const result: Text[] = [], walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
     for (let node = walker.nextNode(); node; node = walker.nextNode()) result.push(node as Text);
     return result;
   };
-  const baseline = (node: Text, start: number, end: number) => {
-    const style = getComputedStyle(node.parentElement!);
-    context.font = style.font;
-    context.direction = style.direction as CanvasDirection;
-    const range = document.createRange(); range.setStart(node, start); range.setEnd(node, end);
+  const relativeVisualTop = (parent: HTMLElement | null, block: Element | null): number => {
     let visualTop = 0;
-    const block = node.parentElement?.closest("p,h1,h2,h3,h4,li");
-    for (let el: HTMLElement | null = node.parentElement; el && el !== block; el = el.parentElement) {
+    for (let el: HTMLElement | null = parent; el && el !== block; el = el.parentElement) {
       const computed = getComputedStyle(el);
       if (computed.position !== "relative") continue;
       const top = parseFloat(computed.top);
       if (Number.isFinite(top)) visualTop += top;
     }
-    return range.getBoundingClientRect().top - visualTop + context.measureText(node.data.slice(start, end)).fontBoundingBoxAscent;
+    return visualTop;
+  };
+  const baseline = (node: Text, start: number, end: number) => {
+    const style = getComputedStyle(node.parentElement!);
+    context.font = style.font;
+    context.direction = style.direction as CanvasDirection;
+    sharedRange.setStart(node, start); sharedRange.setEnd(node, end);
+    const block = node.parentElement?.closest("p,h1,h2,h3,h4,li") ?? null;
+    const visualTop = relativeVisualTop(node.parentElement, block);
+    return sharedRange.getBoundingClientRect().top - visualTop + context.measureText(node.data.slice(start, end)).fontBoundingBoxAscent;
   };
   const blockSelector = "p,h1,h2,h3,h4,li";
   const documentText = (root: Node) => textNodes(root)
@@ -302,23 +456,79 @@ export async function collectInkLines(limits = { visualLines: 300, stagingHeight
       fontHeight = Math.max(fontHeight, font.fontBoundingBoxAscent + font.fontBoundingBoxDescent);
       inkAscent = Math.max(inkAscent, font.actualBoundingBoxAscent);
       inkDescent = Math.max(inkDescent, font.actualBoundingBoxDescent);
+      const nodeVisualTop = relativeVisualTop(node.parentElement, block);
+      const nodeAscent = font.fontBoundingBoxAscent;
+      const cpStarts: number[] = [];
       for (let i = 0; i < node.length;) {
-        const next = i + ((node.data.codePointAt(i) ?? 0) > 0xffff ? 2 : 1), y = baseline(node, i, next);
-        if (node.data.slice(i, next) !== " " && /^\s$/u.test(node.data.slice(i, next))) {
-          const previous = groups.at(-1);
-          if (previous) previous.end = offset + next;
-          else if (pendingWhitespaceStart === null) pendingWhitespaceStart = offset + i;
-          i = next;
-          continue;
-        }
+        cpStarts.push(i);
+        i += (node.data.codePointAt(i) ?? 0) > 0xffff ? 2 : 1;
+      }
+      cpStarts.push(node.length);
+      const charBaseline = (cpIndex: number): number => {
+        sharedRange.setStart(node, cpStarts[cpIndex]);
+        sharedRange.setEnd(node, cpStarts[cpIndex + 1]);
+        return sharedRange.getBoundingClientRect().top - nodeVisualTop + nodeAscent;
+      };
+      const pushCharGroup = (cpIndex: number) => {
+        const y = charBaseline(cpIndex);
         const group = groups.at(-1);
         if (!group || Math.abs(group.baseline - y) > 1) {
-          groups.push({ start: pendingWhitespaceStart ?? offset + i, end: offset + next, baseline: y });
+          groups.push({ start: pendingWhitespaceStart ?? offset + cpStarts[cpIndex], end: offset + cpStarts[cpIndex + 1], baseline: y });
           pendingWhitespaceStart = null;
+        } else {
+          group.end = offset + cpStarts[cpIndex + 1];
         }
-        else group.end = offset + next;
-        i = next;
+      };
+      const scanSegment = (lo: number, hi: number) => {
+        if (hi - lo <= 1) {
+          if (lo < hi) pushCharGroup(lo);
+          return;
+        }
+        sharedRange.setStart(node, cpStarts[lo]);
+        sharedRange.setEnd(node, cpStarts[hi]);
+        const rects = sharedRange.getClientRects();
+        let minTop = Infinity, maxTop = -Infinity;
+        for (let r = 0; r < rects.length; r += 1) {
+          const rect = rects[r];
+          if (rect.height <= 0 && rect.width <= 0) continue;
+          if (rect.top < minTop) minTop = rect.top;
+          if (rect.top > maxTop) maxTop = rect.top;
+        }
+        if (rects.length > 0 && Number.isFinite(minTop) && maxTop - minTop <= 0.5) {
+          const yLo = charBaseline(lo);
+          const yHi = charBaseline(hi - 1);
+          const minY = minTop - nodeVisualTop + nodeAscent;
+          const maxY = maxTop - nodeVisualTop + nodeAscent;
+          if (Math.abs(yLo - yHi) <= 0.5 && Math.abs(yLo - minY) <= 1 && Math.abs(yLo - maxY) <= 1) {
+            const group = groups.at(-1);
+            if (group && Math.abs(group.baseline - yLo) <= 1 && Math.abs(group.baseline - yHi) <= 1 && Math.abs(group.baseline - minY) <= 1 && Math.abs(group.baseline - maxY) <= 1) {
+              group.end = offset + cpStarts[hi];
+              return;
+            }
+            if (!group || (Math.abs(group.baseline - yLo) > 1 && Math.abs(group.baseline - yHi) > 1 && Math.abs(group.baseline - minY) > 1 && Math.abs(group.baseline - maxY) > 1)) {
+              groups.push({ start: pendingWhitespaceStart ?? offset + cpStarts[lo], end: offset + cpStarts[hi], baseline: yLo });
+              pendingWhitespaceStart = null;
+              return;
+            }
+          }
+        }
+        const mid = (lo + hi) >> 1;
+        scanSegment(lo, mid);
+        scanSegment(mid, hi);
+      };
+      const cpCount = cpStarts.length - 1;
+      let segStart = 0;
+      for (let k = 0; k < cpCount; k += 1) {
+        const ch = node.data.slice(cpStarts[k], cpStarts[k + 1]);
+        if (ch !== " " && /^\s$/u.test(ch)) {
+          if (segStart < k) scanSegment(segStart, k);
+          const previous = groups.at(-1);
+          if (previous) previous.end = offset + cpStarts[k + 1];
+          else if (pendingWhitespaceStart === null) pendingWhitespaceStart = offset + cpStarts[k];
+          segStart = k + 1;
+        }
       }
+      if (segStart < cpCount) scanSegment(segStart, cpCount);
       offset += node.length;
     }
     const locateOriginal = (position: number): [Text, number] => {
@@ -334,10 +544,9 @@ export async function collectInkLines(limits = { visualLines: 300, stagingHeight
       try {
         const [startNode, startOffset] = locateOriginal(group.start);
         const [endNode, endOffset] = locateOriginal(Math.max(group.start, group.end));
-        const range = document.createRange();
-        range.setStart(startNode, startOffset);
-        range.setEnd(endNode, endOffset);
-        const rects = Array.from(range.getClientRects()).filter(item => item.width > 1 && item.height > 0);
+        sharedRange.setStart(startNode, startOffset);
+        sharedRange.setEnd(endNode, endOffset);
+        const rects = Array.from(sharedRange.getClientRects()).filter(item => item.width > 1 && item.height > 0);
         if (!rects.length) return { left: rect.left, width: rect.width };
         return rects.reduce((best, item) => {
           const distance = Math.abs(item.top + item.height / 2 - group.baseline);
@@ -501,8 +710,8 @@ export async function collectInkLines(limits = { visualLines: 300, stagingHeight
     const frameBottom = Math.ceil(Math.max(item.image ? elementBounds.bottom + 1 : measuredBaseline + item.fontHeight, elementBounds.bottom));
     // Match the editor: mixed sizes share the earliest font box on this line.
     const fontTops = item.image ? [] : textNodes(element).filter(node => node.length).map(node => {
-      const range = document.createRange(); range.setStart(node, 0); range.setEnd(node, 1);
-      return range.getBoundingClientRect().top;
+      sharedRange.setStart(node, 0); sharedRange.setEnd(node, 1);
+      return sharedRange.getBoundingClientRect().top;
     });
     const paintBoxTop = fontTops.length ? Math.min(...fontTops) - measuredBaseline : undefined;
     lines.push({ block: item.block, heading: item.heading, baseline: item.baseline, offset: item.image ? 0 : measuredBaseline - parseFloat(element.style.top), frameTop: cursor, frameBottom, frameLeft: item.left, frameRight: item.left + item.width, inkTop: 0, inkBottom: 0, inkLeft: Infinity, inkRight: -Infinity, metricTop: item.image ? elementBounds.top : measuredBaseline - item.inkAscent, metricBottom: item.image ? elementBounds.bottom : measuredBaseline + item.inkDescent, paintBoxTop, boxTop: item.image ? 0 : elementBounds.top - measuredBaseline, boxBottom: item.image ? Math.max(1, elementBounds.height) : elementBounds.bottom - measuredBaseline, blank: item.blank, text: element.textContent ?? "", forceBreak: item.forceBreak, image: item.image, tableCells: item.tableCells });
@@ -624,40 +833,49 @@ export async function paginatePdfInk(
   // Non-finite numbers do not survive the browser's JSON result serialization.
   lines.forEach(line => { line.inkTop = Infinity; line.inkBottom = -Infinity; line.inkLeft = Infinity; line.inkRight = -Infinity; });
   let screenshotCount = 0;
-  for (let top = 0; top < total; top += 1024) {
+  const stripHeight = 1024;
+  for (let top = 0; top < total; top += stripHeight) {
+    const h = Math.min(stripHeight, total - top);
+    const stripLines = lines
+      .map((line, index) => ({ index, frameTop: line.frameTop, frameBottom: line.frameBottom }))
+      .filter(line => line.frameBottom > top && line.frameTop < top + h);
+    if (!stripLines.length) continue;
     screenshotCount++;
-    const h = Math.min(1024, total - top);
-    const png = Buffer.from(await page.screenshot({ type: "png", clip: { x: 0, y: top, width: Math.ceil(width) + horizontalOverscan * 4, height: h }, captureBeyondViewport: true })).toString("base64");
-    const bands = await page.evaluate(async ({ png, top, h, lines }) => {
-      const image = new Image(); image.src = `data:image/png;base64,${png}`; await image.decode();
-      const canvas = document.createElement("canvas"); canvas.width = image.width; canvas.height = image.height;
-      const ctx = canvas.getContext("2d")!; ctx.drawImage(image, 0, 0);
-      const pixels = ctx.getImageData(0, 0, canvas.width, canvas.height).data, scale = canvas.height / h;
-      return lines.map(line => {
-        let min: number | null = null, max: number | null = null;
-        let left: number | null = null, right: number | null = null;
-        for (let y = Math.max(0, Math.floor((line.frameTop - top) * scale)); y < Math.min(canvas.height, Math.ceil((line.frameBottom - top) * scale)); y++) {
-          for (let x = 0; x < canvas.width; x++) {
-            const at = (y * canvas.width + x) * 4;
-            if (pixels[at] < 250 || pixels[at + 1] < 250 || pixels[at + 2] < 250) {
-              min = Math.min(min ?? Infinity, top + y / scale);
-              max = Math.max(max ?? -Infinity, top + (y + 1) / scale);
-              left = Math.min(left ?? Infinity, x / scale);
-              right = Math.max(right ?? -Infinity, (x + 1) / scale);
+    const pngBuf = Buffer.from(await page.screenshot({ type: "png", optimizeForSpeed: true, clip: { x: 0, y: top, width: Math.ceil(width) + horizontalOverscan * 4, height: h }, captureBeyondViewport: true }));
+    const decoded = decodePngPixels(pngBuf);
+    const bands = decoded
+      ? scanStripInkBounds(decoded, top, h, stripLines)
+      : await page.evaluate(async ({ png, top, h, stripLines }) => {
+          const image = new Image(); image.src = `data:image/png;base64,${png}`; await image.decode();
+          const canvas = document.createElement("canvas"); canvas.width = image.width; canvas.height = image.height;
+          const ctx = canvas.getContext("2d")!; ctx.drawImage(image, 0, 0);
+          const pixels = ctx.getImageData(0, 0, canvas.width, canvas.height).data, scale = canvas.height / h;
+          return stripLines.map(line => {
+            let min: number | null = null, max: number | null = null;
+            let left: number | null = null, right: number | null = null;
+            for (let y = Math.max(0, Math.floor((line.frameTop - top) * scale)); y < Math.min(canvas.height, Math.ceil((line.frameBottom - top) * scale)); y++) {
+              for (let x = 0; x < canvas.width; x++) {
+                const at = (y * canvas.width + x) * 4;
+                if (pixels[at] < 250 || pixels[at + 1] < 250 || pixels[at + 2] < 250) {
+                  min = Math.min(min ?? Infinity, top + y / scale);
+                  max = Math.max(max ?? -Infinity, top + (y + 1) / scale);
+                  left = Math.min(left ?? Infinity, x / scale);
+                  right = Math.max(right ?? -Infinity, (x + 1) / scale);
+                }
+              }
             }
-          }
-        }
-        return { min, max, left, right };
-      });
-    }, { png, top, h, lines });
-    bands.forEach((band, i) => {
+            return { index: line.index, min, max, left, right };
+          });
+        }, { png: pngBuf.toString("base64"), top, h, stripLines });
+    for (const band of bands) {
       if (band.min !== null && band.max !== null) {
-        lines[i].inkTop = Math.min(lines[i].inkTop, band.min);
-        lines[i].inkBottom = Math.max(lines[i].inkBottom, band.max);
-        lines[i].inkLeft = Math.min(lines[i].inkLeft, band.left! - stageOffset - horizontalOverscan);
-        lines[i].inkRight = Math.max(lines[i].inkRight, band.right! - stageOffset - horizontalOverscan);
+        const line = lines[band.index];
+        line.inkTop = Math.min(line.inkTop, band.min);
+        line.inkBottom = Math.max(line.inkBottom, band.max);
+        line.inkLeft = Math.min(line.inkLeft, band.left! - stageOffset - horizontalOverscan);
+        line.inkRight = Math.max(line.inkRight, band.right! - stageOffset - horizontalOverscan);
       }
-    });
+    }
   }
   const baselines = await page.$$eval("[data-pdf-ink-line]", elements => elements.map(element => Number((element as HTMLElement).dataset.pdfMeasureBaseline)));
   lines.forEach((line, i) => {
