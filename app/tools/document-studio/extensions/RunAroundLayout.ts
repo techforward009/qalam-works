@@ -189,6 +189,7 @@ class RunAroundView {
   private fontEpoch = 0;
   private destroyed = false;
   private fonts: FontFaceSet | null = null;
+  private loadingWidthCache = new Map<string, number[]>();
 
   constructor(private view: EditorView) {
     ensureEditorRunAroundBidiGuardStyle(view.dom.ownerDocument);
@@ -210,6 +211,7 @@ class RunAroundView {
       this.fonts.removeEventListener("loadingdone", this.onFontsDone);
     }
     this.fonts = null;
+    this.loadingWidthCache.clear();
   }
 
   private attachFontListeners() {
@@ -225,6 +227,7 @@ class RunAroundView {
         if (this.destroyed || this.view.isDestroyed) return;
         if (!initiallyLoaded) {
           intrinsicWidthCache.clear();
+          this.loadingWidthCache.clear();
           this.fontEpoch += 1;
         }
         this.schedule();
@@ -235,6 +238,7 @@ class RunAroundView {
   private onFontsDone = () => {
     if (this.destroyed || this.view.isDestroyed) return;
     intrinsicWidthCache.clear();
+    this.loadingWidthCache.clear();
     this.fontEpoch += 1;
     this.schedule();
   };
@@ -303,9 +307,51 @@ class RunAroundView {
         });
       }
     }
-    const widgets: PlannedWidget[] = [];
-    const justifyBlocks: Array<{ pos: number; size: number }> = [];
-    const segmentStyles: Array<{ from: number; to: number; style: string }> = [];
+
+    const canGlobalCache = fontsLoaded(view.dom.ownerDocument);
+    const activeCache = canGlobalCache ? intrinsicWidthCache : this.loadingWidthCache;
+
+    type RunPlanItem = {
+      isIntrinsic: boolean;
+      pieces: TextPiece[];
+      joined: string;
+      key: string;
+      widths?: number[];
+    };
+    type PendingMeasureItem = {
+      key: string;
+      isIntrinsic: boolean;
+      pieces: TextPiece[];
+      joined: string;
+      nodes: Text[];
+      direction: "rtl" | "ltr";
+      fontSize: number;
+      targets: RunPlanItem[];
+    };
+    type CandidateBlock = {
+      pos: number;
+      nodeSize: number;
+      contentEnd: number;
+      dom: HTMLElement;
+      style: CSSStyleDeclaration;
+      contentLeft: number;
+      contentRight: number;
+      blockTop: number;
+      blockBottom: number;
+      overlapTop: number;
+      painted: number;
+      lineHeight: number;
+      fallback: number;
+      indent: number;
+      rtl: boolean;
+      runs: RunPlanItem[];
+    };
+
+    const candidates: CandidateBlock[] = [];
+    const pending: PendingMeasureItem[] = [];
+    const pendingByKey = new Map<string, PendingMeasureItem>();
+    const probeBox: { el: HTMLDivElement | null } = { el: null };
+
     view.state.doc.descendants((node, pos) => {
       if (!node.isTextblock) return;
       if (insideTable(view.state.doc, pos)) return false;
@@ -327,87 +373,194 @@ class RunAroundView {
       const contentEnd = pos + node.nodeSize - 1;
       const sampleAt = Math.min(contentStart, Math.max(contentStart, contentEnd - 1));
       const sample = view.coordsAtPos(sampleAt);
-      // The painted line box, not the CSS line-height. Nastaliq's computed
-      // line-height is taller than the line the browser actually wraps, and
-      // that stride skipped a second object below the first.
       const painted = Math.max(1, (sample.bottom - sample.top) / scale);
       const cssHeight = parseFloat(style.lineHeight);
       const lineHeight = resolveRunAroundLinePitch(cssHeight, painted);
-      // The paragraph border box does not move when gap, break, or skip widgets
-      // are inserted inside it. Reading coordsAtPos here would follow those
-      // widgets and the next measurement would undo the wrap.
+      const verticalOverhang = painted > lineHeight + 0.5 ? (painted - lineHeight) / 2 : 0;
+      if (!exclusions.some(exclusion => exclusion.top < blockBottom + verticalOverhang && exclusion.bottom > blockTop - verticalOverhang && exclusion.left < contentRight && exclusion.right > contentLeft)) return false;
+
       const borderTop = parseFloat(style.borderTopWidth) || 0;
       const padTop = parseFloat(style.paddingTop) || 0;
       const overlapTop = toPageY(bounds.top) + borderTop + padTop;
       const fallback = (parseFloat(style.fontSize) || 16) * 0.5;
       const indent = parseFloat(style.textIndent) || 0;
       const rtl = style.direction !== "ltr";
-      const glyphs: Glyph[] = [];
-      for (let at = contentStart; at < contentEnd && glyphs.length < 8000;) {
+      const baseFontSig = fontSignature(style);
+
+      // Extract PM inline runs first and match once against DOM text spans to avoid O(words) view.domAtPos().
+      const pmTextNodes: Array<{ pos: number; text: string; breakBefore: boolean }> = [];
+      let totalPmLen = 0;
+      let hasMixedInlineText = false;
+      let afterBreak = true;
+      for (let at = contentStart; at < contentEnd;) {
         const after = view.state.doc.resolve(at).nodeAfter;
         if (!after) break;
         if (!after.isText || !after.text) {
+          afterBreak = true;
           at += Math.max(1, after.nodeSize);
           continue;
         }
-        // Adjacent text nodes are one run. A bold or italic boundary is not
-        // a word boundary. A hard break or inline atom ends the run.
-        const pieces: TextPiece[] = [];
-        const seenFonts = new Map<Element, string>();
-        while (at < contentEnd && pieces.length < 400) {
-          const next = view.state.doc.resolve(at).nodeAfter;
-          if (!next?.isText || !next.text) break;
-          // Bold and italic are already separate text nodes. Split only when
-          // one node paints Urdu and Latin in different families. Firefox
-          // reports a different computed weight than nodeDOM, and splitting
-          // on that weight drops marked words onto the object.
-          if (!/[A-Za-z0-9]/.test(next.text)) {
-            pieces.push({ pos: at, text: next.text, font: fontAtNode(view, at, style) });
+        pmTextNodes.push({ pos: at, text: after.text, breakBefore: afterBreak });
+        totalPmLen += after.text.length;
+        if (/[A-Za-z0-9]/.test(after.text)) hasMixedInlineText = true;
+        afterBreak = false;
+        at += after.nodeSize;
+      }
+      if (!pmTextNodes.length) return false;
+
+      const domFontInfo = hasMixedInlineText ? collectDomFontSpans(dom, style) : null;
+      const domMatchesPm = domFontInfo !== null && domFontInfo.totalLen === totalPmLen;
+
+      const seenFonts = new Map<Element, string>();
+      const runs: RunPlanItem[] = [];
+      let currentPieces: TextPiece[] = [];
+      let pmOffset = 0;
+      let totalCharsQueued = 0;
+
+      const flushPieces = () => {
+        if (!currentPieces.length) return;
+        const pieces = currentPieces;
+        currentPieces = [];
+        const isIntrinsic = pieces.length === 1 && !/[A-Za-z0-9]/.test(pieces[0].text) && pieces[0].font === baseFontSig;
+        const joined = isIntrinsic ? pieces[0].text : pieces.map(p => p.text).join("");
+        const key = isIntrinsic
+          ? `${style.fontFamily}\n${style.fontSize}\n${style.fontWeight}\n${style.fontStyle}\n${style.direction}\n${style.letterSpacing}\n${style.fontFeatureSettings}\n${style.fontVariantLigatures}\n${style.textRendering}\n${joined}`
+          : `${style.direction}\n${pieces.map(p => `${p.font}\n${p.text}`).join("\n")}`;
+        const cached = activeCache.get(key);
+        const runItem: RunPlanItem = { isIntrinsic, pieces, joined, key, widths: cached };
+        runs.push(runItem);
+        if (!cached) {
+          const existingPending = pendingByKey.get(key);
+          if (existingPending) {
+            existingPending.targets.push(runItem);
+            return;
+          }
+          if (!probeBox.el) {
+            probeBox.el = document.createElement("div");
+            probeBox.el.setAttribute("aria-hidden", "true");
+            probeBox.el.style.cssText = "position:fixed;left:-100000px;top:0;white-space:nowrap;opacity:0;pointer-events:none;";
+          }
+          const built = buildProbeRow(style, isIntrinsic ? [{ pos: pieces[0].pos, text: joined, font: baseFontSig }] : pieces, isIntrinsic);
+          probeBox.el.appendChild(built.row);
+          if (built.nodes.length === (isIntrinsic ? 1 : pieces.length)) {
+            const item: PendingMeasureItem = {
+              key,
+              isIntrinsic,
+              pieces: isIntrinsic ? [{ pos: pieces[0].pos, text: joined, font: baseFontSig }] : pieces,
+              joined,
+              nodes: built.nodes,
+              direction: rtl ? "rtl" : "ltr",
+              fontSize: parseFloat(style.fontSize) || 16,
+              targets: [runItem],
+            };
+            pending.push(item);
+            pendingByKey.set(key, item);
           } else {
-            let offset = 0;
-            while (offset < next.text.length && pieces.length < 2000) {
-              const end = Math.max(offset + 1, wordEnd(next.text, offset));
-              const font = fontAt(view, at + offset, style, seenFonts);
-              const previous = pieces[pieces.length - 1];
-              const continues = previous && previous.pos + previous.text.length === at + offset && firstFamily(previous.font) === firstFamily(font);
-              if (continues) previous.text += next.text.slice(offset, end);
-              else pieces.push({ pos: at + offset, text: next.text.slice(offset, end), font });
-              offset = end;
-            }
+            runItem.widths = [];
           }
-          at += next.nodeSize;
         }
-        // Widths come from an undecorated probe. A gap widget changes
-        // Nastaliq shaping, so measuring the decorated line makes one word
-        // jump from side to side on every pass. Only use the block-style fast
-        // path when the single text node carries no inline font/size overrides.
-        if (pieces.length === 1 && !/[A-Za-z0-9]/.test(pieces[0].text) && pieces[0].font === fontSignature(style)) {
-          const widths = intrinsicWordWidths(dom, pieces[0].text);
-          let offset = 0;
-          let unit = 0;
-          while (offset < pieces[0].text.length && glyphs.length < 8000) {
-            // wordEnd returns the absolute end, not a length.
-            const end = Math.max(offset + 1, wordEnd(pieces[0].text, offset));
-            const slice = pieces[0].text.slice(offset, end);
-            const blank = !slice.trim();
-            const measured = widths[unit] ?? 0;
-            glyphs.push({
-              pos: pieces[0].pos + offset,
-              width: measured > 0 ? Math.round(measured * 100) / 100 : blank ? 0 : fallback,
-              space: blank,
-            });
-            offset = end;
-            unit += 1;
-          }
+      };
+
+      for (const pmNode of pmTextNodes) {
+        if (totalCharsQueued > 32000) break;
+        if (pmNode.breakBefore) flushPieces();
+        if (!/[A-Za-z0-9]/.test(pmNode.text)) {
+          currentPieces.push({ pos: pmNode.pos, text: pmNode.text, font: fontAtNode(view, pmNode.pos, style) });
         } else {
-          pushShapedWords(glyphs, dom, pieces, fallback);
+          let offset = 0;
+          while (offset < pmNode.text.length && currentPieces.length < 2000) {
+            const end = Math.max(offset + 1, wordEnd(pmNode.text, offset));
+            const font = domMatchesPm
+              ? fontAtDomOffset(domFontInfo.spans, pmOffset + offset, baseFontSig)
+              : fontAt(view, pmNode.pos + offset, style, seenFonts);
+            const previous = currentPieces[currentPieces.length - 1];
+            const continues = previous && previous.pos + previous.text.length === pmNode.pos + offset && firstFamily(previous.font) === firstFamily(font);
+            if (continues) previous.text += pmNode.text.slice(offset, end);
+            else currentPieces.push({ pos: pmNode.pos + offset, text: pmNode.text.slice(offset, end), font });
+            offset = end;
+          }
+        }
+        pmOffset += pmNode.text.length;
+        totalCharsQueued += pmNode.text.length;
+      }
+      flushPieces();
+      if (!runs.length) return false;
+
+      candidates.push({
+        pos,
+        nodeSize: node.nodeSize,
+        contentEnd,
+        dom,
+        style,
+        contentLeft,
+        contentRight,
+        blockTop,
+        blockBottom,
+        overlapTop,
+        painted,
+        lineHeight,
+        fallback,
+        indent,
+        rtl,
+        runs,
+      });
+      return false;
+    });
+
+    // Single batched layout pass for all uncached runs across the document.
+    const batchProbe = probeBox.el;
+    if (batchProbe && pending.length) {
+      document.body.appendChild(batchProbe);
+      const sharedRange = document.createRange();
+      for (const item of pending) {
+        const widths = measureProbeTokens(
+          item.nodes,
+          item.pieces,
+          item.joined,
+          item.direction,
+          item.fontSize,
+          sharedRange,
+          !item.isIntrinsic,
+        );
+        if (activeCache.size > 256) activeCache.clear();
+        activeCache.set(item.key, widths);
+        for (const target of item.targets) target.widths = widths;
+      }
+      batchProbe.remove();
+    } else if (batchProbe) {
+      batchProbe.remove();
+    }
+
+    const widgets: PlannedWidget[] = [];
+    const justifyBlocks: Array<{ pos: number; size: number }> = [];
+    const segmentStyles: Array<{ from: number; to: number; style: string }> = [];
+
+    for (const block of candidates) {
+      const glyphs: Glyph[] = [];
+      for (const run of block.runs) {
+        if (glyphs.length >= 8000) break;
+        const widths = run.widths ?? activeCache.get(run.key) ?? [];
+        const joined = run.joined;
+        let unit = 0;
+        for (let offset = 0; offset < joined.length && glyphs.length < 8000;) {
+          const end = Math.max(offset + 1, wordEnd(joined, offset));
+          const slice = joined.slice(offset, end);
+          const blank = !slice.trim();
+          const measured = widths[unit] ?? 0;
+          glyphs.push({
+            pos: run.isIntrinsic ? run.pieces[0].pos + offset : documentPos(run.pieces, offset),
+            width: measured > 0 ? Math.round(measured * 100) / 100 : blank ? 0 : block.fallback,
+            space: blank,
+          });
+          offset = end;
+          unit += 1;
         }
       }
-      if (!glyphs.length) return false;
-      const tagged = dom.getAttribute("data-text-align");
-      const alignName = tagged || (style.textAlign === "justify" && style.textAlignLast === "justify" ? "justify-all" : style.textAlign);
+      if (!glyphs.length) continue;
+      const tagged = block.dom.getAttribute("data-text-align");
+      const alignName = tagged || (block.style.textAlign === "justify" && block.style.textAlignLast === "justify" ? "justify-all" : block.style.textAlign);
       const blockFloats = isPaged
-        ? Array.from(dom.querySelectorAll<HTMLElement>("[data-image-wrap-spacer]")).map(sp => {
+        ? Array.from(block.dom.querySelectorAll<HTMLElement>("[data-image-wrap-spacer]")).map(sp => {
             const sr = sp.getBoundingClientRect();
             return {
               side: sp.getAttribute("data-image-wrap-spacer") === "left" ? "left" as const : "right" as const,
@@ -418,8 +571,7 @@ class RunAroundView {
             };
           })
         : pagelessImageFloats;
-      const verticalOverhang = painted > lineHeight + 0.5 ? (painted - lineHeight) / 2 : 0;
-      if (!exclusions.some(exclusion => exclusion.top < blockBottom + verticalOverhang && exclusion.bottom > blockTop - verticalOverhang && exclusion.left < contentRight && exclusion.right > contentLeft)) return false;
+      const verticalOverhang = block.painted > block.lineHeight + 0.5 ? (block.painted - block.lineHeight) / 2 : 0;
       const flow = {
         pages,
         align: alignName,
@@ -427,9 +579,9 @@ class RunAroundView {
         verticalOverhang,
         segments: [] as Array<{ from: number; to: number; width: number; wordSpacing: number; edge: "left" | "right" }>,
       };
-      const planned = planRunAroundWidgets(glyphs, overlapTop, lineHeight, (firstLine, lineTop, lineBottom) => {
-        let left = contentLeft;
-        let right = contentRight;
+      const planned = planRunAroundWidgets(glyphs, block.overlapTop, block.lineHeight, (firstLine, lineTop, lineBottom) => {
+        let left = block.contentLeft;
+        let right = block.contentRight;
         if (typeof lineTop === "number" && typeof lineBottom === "number" && blockFloats.length) {
           for (const fl of blockFloats) {
             if (lineBottom <= fl.top + 0.5 || lineTop >= fl.bottom - 0.5) continue;
@@ -437,21 +589,21 @@ class RunAroundView {
             else right = Math.min(right, fl.left);
           }
           if (!(left < right)) {
-            left = contentLeft;
-            right = contentRight;
+            left = block.contentLeft;
+            right = block.contentRight;
           }
         }
-        if (!firstLine || !indent) return { left, right };
-        return rtl
-          ? { left, right: right - indent }
-          : { left: left + indent, right };
-      }, exclusions, rtl ? "rtl" : "ltr", flow);
-      const dir: "rtl" | "ltr" = rtl ? "rtl" : "ltr";
+        if (!firstLine || !block.indent) return { left, right };
+        return block.rtl
+          ? { left, right: right - block.indent }
+          : { left: left + block.indent, right };
+      }, exclusions, block.rtl ? "rtl" : "ltr", flow);
+      const dir: "rtl" | "ltr" = block.rtl ? "rtl" : "ltr";
       widgets.push(...planned.map(w => ({ ...w, dir })));
-      if ((alignName === "justify" || alignName === "justify-all") && planned.length) justifyBlocks.push({ pos, size: node.nodeSize });
+      if ((alignName === "justify" || alignName === "justify-all") && planned.length) justifyBlocks.push({ pos: block.pos, size: block.nodeSize });
       for (const seg of flow.segments) {
         const from = glyphs[seg.from]?.pos;
-        const toPos = seg.to < glyphs.length ? glyphs[seg.to].pos : contentEnd;
+        const toPos = seg.to < glyphs.length ? glyphs[seg.to].pos : block.contentEnd;
         if (from == null || toPos <= from || !(seg.wordSpacing > 0.05)) continue;
         segmentStyles.push({
           from,
@@ -459,8 +611,7 @@ class RunAroundView {
           style: `word-spacing:${seg.wordSpacing.toFixed(2)}px;letter-spacing:0`,
         });
       }
-      return false;
-    });
+    }
     this.publish(state, widgets, justifyBlocks, segmentStyles);
   }
 
@@ -485,22 +636,6 @@ class RunAroundView {
   }
 }
 
-/** Cursor travel of one word. Ink boxes overlap in Nastaliq, so summing them overstates the run. */
-function advanceWidth(node: Text, start: number, end: number): number {
-  const caret = (offset: number) => {
-    const range = document.createRange();
-    range.setStart(node, offset);
-    range.collapse(true);
-    return range.getBoundingClientRect().left;
-  };
-  const width = Math.abs(caret(end) - caret(start));
-  if (width > 0) return width;
-  const range = document.createRange();
-  range.setStart(node, start);
-  range.setEnd(node, end);
-  return shapedWidth([...range.getClientRects()]);
-}
-
 function shapedWidth(rects: DOMRect[]): number {
   const lines = new Map<number, { min: number; max: number }>();
   for (const rect of rects) {
@@ -520,6 +655,61 @@ interface TextPiece {
   pos: number;
   text: string;
   font: string;
+}
+
+interface DomFontSpan {
+  start: number;
+  end: number;
+  font: string;
+}
+
+function collectDomFontSpans(dom: HTMLElement, fallback: CSSStyleDeclaration): { spans: DomFontSpan[]; totalLen: number } {
+  const doc = dom.ownerDocument ?? document;
+  const walker = doc.createTreeWalker(dom, 4 /* NodeFilter.SHOW_TEXT */);
+  const baseFontSig = fontSignature(fallback);
+  const seen = new Map<Element, string>();
+  const spans: DomFontSpan[] = [];
+  let totalLen = 0;
+  let node: Node | null;
+  while ((node = walker.nextNode())) {
+    const text = node as Text;
+    if (!text.data.length) continue;
+    const parent = text.parentElement;
+    if (parent?.closest("[data-run-around-bidi], [data-run-around-gap], [data-run-around-break], [data-run-around-skip], [data-run-around-space]")) {
+      continue;
+    }
+    let font: string;
+    if (!parent || parent === dom) {
+      font = baseFontSig;
+    } else {
+      const cached = seen.get(parent);
+      if (cached !== undefined) {
+        font = cached;
+      } else {
+        font = elementFontSignature(parent, fallback);
+        seen.set(parent, font);
+      }
+    }
+    const start = totalLen;
+    totalLen += text.data.length;
+    const prev = spans[spans.length - 1];
+    if (prev && prev.font === font && prev.end === start) prev.end = totalLen;
+    else spans.push({ start, end: totalLen, font });
+  }
+  return { spans, totalLen };
+}
+
+function fontAtDomOffset(spans: readonly DomFontSpan[], offset: number, fallbackFont: string): string {
+  let lo = 0;
+  let hi = spans.length - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const span = spans[mid];
+    if (offset < span.start) hi = mid - 1;
+    else if (offset >= span.end) lo = mid + 1;
+    else return span.font;
+  }
+  return fallbackFont;
 }
 
 function firstFamily(signature: string): string {
@@ -575,6 +765,157 @@ function documentPos(pieces: readonly TextPiece[], index: number): number {
   return last.pos + last.text.length;
 }
 
+function buildProbeRow(
+  style: CSSStyleDeclaration,
+  pieces: readonly TextPiece[],
+  isIntrinsic: boolean,
+): { row: HTMLDivElement; nodes: Text[] } {
+  const row = document.createElement("div");
+  if (isIntrinsic) {
+    row.style.cssText = [
+      "white-space:nowrap",
+      `direction:${style.direction}`, `font-family:${style.fontFamily}`, `font-size:${style.fontSize}`,
+      `font-weight:${style.fontWeight}`, `font-style:${style.fontStyle}`, `letter-spacing:${style.letterSpacing}`,
+      `word-spacing:${style.wordSpacing}`, `line-height:${style.lineHeight}`,
+      `font-feature-settings:${style.fontFeatureSettings}`, `font-variant-ligatures:${style.fontVariantLigatures}`,
+      `text-rendering:${style.textRendering}`,
+    ].join(";");
+    row.textContent = pieces[0]?.text ?? "";
+    const text = row.firstChild;
+    return { row, nodes: text && text.nodeType === Node.TEXT_NODE ? [text as Text] : [] };
+  }
+  row.style.cssText = `white-space:nowrap;direction:${style.direction};text-rendering:${style.textRendering};`;
+  const nodes: Text[] = [];
+  for (const piece of pieces) {
+    const [family, size, weight, fontStyle, spacing, wordSpacing, features, ligatures, textRendering] = piece.font.split("\n");
+    const span = document.createElement("span");
+    span.style.fontFamily = family;
+    span.style.fontSize = size;
+    span.style.fontWeight = weight;
+    span.style.fontStyle = fontStyle;
+    span.style.letterSpacing = spacing;
+    span.style.wordSpacing = wordSpacing;
+    if (features) span.style.fontFeatureSettings = features;
+    if (ligatures) span.style.fontVariantLigatures = ligatures;
+    if (textRendering) span.style.textRendering = textRendering;
+    span.textContent = piece.text;
+    row.appendChild(span);
+    const text = span.firstChild;
+    if (text && text.nodeType === Node.TEXT_NODE) nodes.push(text as Text);
+  }
+  return { row, nodes };
+}
+
+/**
+ * Measures word/space token widths for one DOM probe row in a single boundary
+ * caret pass (`N+1` reads instead of `2N`), invoking `getClientRects()` lazily
+ * only on bidi/Latin/digit boundaries or anomalous caret jumps.
+ */
+function measureProbeTokens(
+  nodes: readonly Text[],
+  pieces: readonly TextPiece[],
+  joined: string,
+  direction: "rtl" | "ltr",
+  fontSize: number,
+  range: Range,
+  shapedBidiGuard: boolean,
+): number[] {
+  const widths: number[] = [];
+  if (!nodes.length || nodes.length !== pieces.length || !joined.length) return widths;
+  const locate = (index: number) => {
+    if (nodes.length === 1) {
+      return { node: nodes[0], offset: Math.max(0, Math.min(pieces[0].text.length, index)) };
+    }
+    let cursor = 0;
+    for (let i = 0; i < pieces.length; i += 1) {
+      const len = pieces[i].text.length;
+      if (index < cursor + len || i === pieces.length - 1) {
+        return { node: nodes[i], offset: Math.max(0, Math.min(len, index - cursor)) };
+      }
+      cursor += len;
+    }
+    return { node: nodes[0], offset: 0 };
+  };
+
+  const bidiRe = direction === "rtl"
+    ? /[A-Za-z0-9\u200E\u202A-\u202E\u2066-\u2069]/
+    : /[\u0590-\u08FF\uFB1D-\uFEFF\u200F\u202A-\u202E\u2066-\u2069]/;
+  const hasAnyBidi = shapedBidiGuard && bidiRe.test(joined);
+  const maxSpaceAdvance = Math.max(12, fontSize);
+  const maxWordAdvance = Math.max(240, fontSize * 18);
+
+  const tokens: Array<{ offset: number; end: number; blank: boolean; hasBidi: boolean }> = [];
+  for (let offset = 0; offset < joined.length;) {
+    const end = wordEnd(joined, offset);
+    const slice = joined.slice(offset, end);
+    tokens.push({
+      offset,
+      end,
+      blank: !slice.trim(),
+      hasBidi: hasAnyBidi ? bidiRe.test(slice) : false,
+    });
+    offset = end;
+  }
+
+  range.setStart(nodes[0], 0);
+  range.collapse(true);
+  let startLeft = range.getBoundingClientRect().left;
+
+  for (let i = 0; i < tokens.length; i += 1) {
+    const tok = tokens[i];
+    const finish = locate(tok.end);
+    range.setStart(finish.node, finish.offset);
+    range.collapse(true);
+    const endLeft = range.getBoundingClientRect().left;
+    const advance = Math.abs(endLeft - startLeft);
+    const reversed = direction === "rtl" ? endLeft > startLeft : endLeft < startLeft;
+    const neighborBidi = tok.hasBidi || (i > 0 && tokens[i - 1].hasBidi) || (i + 1 < tokens.length && tokens[i + 1].hasBidi);
+    const anomalous = reversed
+      || (tok.blank
+        ? (advance <= 0 || advance > maxSpaceAdvance)
+        : (advance <= 0 || advance > maxWordAdvance));
+
+    if (!shapedBidiGuard) {
+      if (advance > 0) {
+        widths.push(advance);
+      } else {
+        const start = locate(tok.offset);
+        range.setStart(start.node, start.offset);
+        range.setEnd(finish.node, finish.offset);
+        widths.push(shapedWidth([...range.getClientRects()]));
+      }
+    } else if (!neighborBidi && !anomalous) {
+      widths.push(advance);
+    } else {
+      const start = locate(tok.offset);
+      range.setStart(start.node, start.offset);
+      range.setEnd(finish.node, finish.offset);
+      const rects = [...range.getClientRects()];
+      const ink = shapedWidth(rects);
+      let minLeft = Number.POSITIVE_INFINITY;
+      let maxRight = Number.NEGATIVE_INFINITY;
+      for (const rect of rects) {
+        if (rect.width <= 0) continue;
+        minLeft = Math.min(minLeft, rect.left);
+        maxRight = Math.max(maxRight, rect.right);
+      }
+      // At RTL/LTR bidi boundaries, collapsed carets can jump across the entire
+      // opposite-direction run. Allow ±6px Nastaliq cursive overhang, and cap
+      // zero-width space advance so bidi-boundary spaces never inflate.
+      const caretOnToken = ink > 0
+        && startLeft >= minLeft - 6 && startLeft <= maxRight + 6
+        && endLeft >= minLeft - 6 && endLeft <= maxRight + 6;
+      widths.push(
+        tok.blank
+          ? (advance > 0 && advance <= maxSpaceAdvance ? advance : ink)
+          : (advance > 0 && caretOnToken ? advance : ink),
+      );
+    }
+    startLeft = endLeft;
+  }
+  return widths;
+}
+
 /** One nowrap probe, with each mark's font kept, so a split word is measured as the browser shapes it. */
 function pushShapedWords(glyphs: Glyph[], source: HTMLElement, pieces: readonly TextPiece[], fallback: number): void {
   const style = getComputedStyle(source);
@@ -583,83 +924,24 @@ function pushShapedWords(glyphs: Glyph[], source: HTMLElement, pieces: readonly 
   const canCache = fontsLoaded(source.ownerDocument);
   let widths = canCache ? intrinsicWidthCache.get(key) : undefined;
   if (!widths) {
-    widths = [];
     const probe = document.createElement("div");
     probe.setAttribute("aria-hidden", "true");
-    probe.style.cssText = `position:fixed;left:-100000px;top:0;white-space:nowrap;opacity:0;pointer-events:none;direction:${style.direction};text-rendering:${style.textRendering};`;
-    const nodes: Text[] = [];
-    for (const piece of pieces) {
-      const [family, size, weight, fontStyle, spacing, wordSpacing, features, ligatures, textRendering] = piece.font.split("\n");
-      const span = document.createElement("span");
-      span.style.fontFamily = family;
-      span.style.fontSize = size;
-      span.style.fontWeight = weight;
-      span.style.fontStyle = fontStyle;
-      span.style.letterSpacing = spacing;
-      span.style.wordSpacing = wordSpacing;
-      if (features) span.style.fontFeatureSettings = features;
-      if (ligatures) span.style.fontVariantLigatures = ligatures;
-      if (textRendering) span.style.textRendering = textRendering;
-      span.textContent = piece.text;
-      probe.appendChild(span);
-      const text = span.firstChild;
-      if (text && text.nodeType === Node.TEXT_NODE) nodes.push(text as Text);
-    }
+    probe.style.cssText = "position:fixed;left:-100000px;top:0;white-space:nowrap;opacity:0;pointer-events:none;";
+    const built = buildProbeRow(style, pieces, false);
+    probe.appendChild(built.row);
     document.body.appendChild(probe);
-    const locate = (index: number) => {
-      let cursor = 0;
-      for (let i = 0; i < pieces.length; i += 1) {
-        const len = pieces[i].text.length;
-        if (index < cursor + len || i === pieces.length - 1) {
-          return { node: nodes[i], offset: Math.max(0, Math.min(len, index - cursor)) };
-        }
-        cursor += len;
-      }
-      return { node: nodes[0], offset: 0 };
-    };
-    if (nodes.length === pieces.length) {
-      for (let offset = 0; offset < joined.length;) {
-        const end = wordEnd(joined, offset);
-        const start = locate(offset);
-        const finish = locate(end);
-        const range = document.createRange();
-        range.setStart(start.node, start.offset);
-        range.setEnd(finish.node, finish.offset);
-        const startCaret = range.cloneRange();
-        startCaret.collapse(true);
-        const endCaret = range.cloneRange();
-        endCaret.collapse(false);
-        const slice = joined.slice(offset, end);
-        const blank = !slice.trim();
-        const rects = [...range.getClientRects()];
-        const ink = shapedWidth(rects);
-        let minLeft = Number.POSITIVE_INFINITY;
-        let maxRight = Number.NEGATIVE_INFINITY;
-        for (const rect of rects) {
-          if (rect.width <= 0) continue;
-          minLeft = Math.min(minLeft, rect.left);
-          maxRight = Math.max(maxRight, rect.right);
-        }
-        const startLeft = startCaret.getBoundingClientRect().left;
-        const endLeft = endCaret.getBoundingClientRect().left;
-        const advance = Math.abs(endLeft - startLeft);
-        // At RTL/LTR bidi boundaries, collapsed carets can jump across the entire
-        // opposite-direction run. Allow ±6px Nastaliq cursive overhang, and cap
-        // zero-width space advance so bidi-boundary spaces never inflate.
-        const maxSpaceAdvance = Math.max(12, parseFloat(style.fontSize) || 16);
-        const caretOnToken = ink > 0
-          && startLeft >= minLeft - 6 && startLeft <= maxRight + 6
-          && endLeft >= minLeft - 6 && endLeft <= maxRight + 6;
-        const width = blank
-          ? (advance > 0 && advance <= maxSpaceAdvance ? advance : ink)
-          : (advance > 0 && caretOnToken ? advance : ink);
-        widths.push(width);
-        offset = end;
-      }
-    }
+    widths = measureProbeTokens(
+      built.nodes,
+      pieces,
+      joined,
+      style.direction === "ltr" ? "ltr" : "rtl",
+      parseFloat(style.fontSize) || 16,
+      document.createRange(),
+      true,
+    );
     probe.remove();
     if (canCache) {
-      if (intrinsicWidthCache.size > 80) intrinsicWidthCache.clear();
+      if (intrinsicWidthCache.size > 256) intrinsicWidthCache.clear();
       intrinsicWidthCache.set(key, widths);
     }
   }
@@ -684,40 +966,4 @@ const intrinsicWidthCache = new Map<string, number[]>();
 function fontsLoaded(doc?: Document | null): boolean {
   const fonts = doc?.fonts ?? (typeof document !== "undefined" ? document.fonts : undefined);
   return !fonts || fonts.status === "loaded";
-}
-
-/** Shaped width of each word in `text`, with its real neighbors and no wrap widgets. */
-function intrinsicWordWidths(source: HTMLElement, text: string): number[] {
-  const style = getComputedStyle(source);
-  const key = `${style.fontFamily}\n${style.fontSize}\n${style.fontWeight}\n${style.fontStyle}\n${style.direction}\n${style.letterSpacing}\n${style.fontFeatureSettings}\n${style.fontVariantLigatures}\n${style.textRendering}\n${text}`;
-  const canCache = fontsLoaded(source.ownerDocument);
-  const cached = canCache ? intrinsicWidthCache.get(key) : undefined;
-  if (cached) return cached;
-  const probe = document.createElement("div");
-  probe.setAttribute("aria-hidden", "true");
-  probe.style.cssText = [
-    "position:fixed", "left:-100000px", "top:0", "white-space:nowrap", "opacity:0", "pointer-events:none",
-    `direction:${style.direction}`, `font-family:${style.fontFamily}`, `font-size:${style.fontSize}`,
-    `font-weight:${style.fontWeight}`, `font-style:${style.fontStyle}`, `letter-spacing:${style.letterSpacing}`,
-    `word-spacing:${style.wordSpacing}`, `line-height:${style.lineHeight}`,
-    `font-feature-settings:${style.fontFeatureSettings}`, `font-variant-ligatures:${style.fontVariantLigatures}`,
-    `text-rendering:${style.textRendering}`,
-  ].join(";");
-  probe.textContent = text;
-  document.body.appendChild(probe);
-  const node = probe.firstChild;
-  const widths: number[] = [];
-  if (node && node.nodeType === Node.TEXT_NODE) {
-    for (let offset = 0; offset < text.length;) {
-      const end = wordEnd(text, offset);
-      widths.push(advanceWidth(node as Text, offset, end));
-      offset = end;
-    }
-  }
-  probe.remove();
-  if (canCache) {
-    if (intrinsicWidthCache.size > 80) intrinsicWidthCache.clear();
-    intrinsicWidthCache.set(key, widths);
-  }
-  return widths;
 }

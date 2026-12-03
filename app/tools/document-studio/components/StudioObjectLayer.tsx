@@ -3,7 +3,7 @@ import {nativeCaretSnapshot} from "../utils/nativeCaretSnapshot";
 import {pageProjection,projectPoint,facingArrowKey,facingTextRect,facingLineTop,requestCanonicalFrame,cancelCanonicalFrame,withCanonicalPages,facingSlot,unprojectPoint,facingExtent,type PageProjection} from "../utils/facingPages";
 import { StudioScreenOverlay } from "./StudioScreenOverlay";
 
-import { useEffect, useImperativeHandle, useLayoutEffect, useRef, useState, type CSSProperties, type Ref } from "react";
+import { useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type Ref } from "react";
 import { useStudioCaretVisibility } from "./useStudioCaretVisibility";
 import { caretGeometry } from "../utils/caretGeometry";
 import { getQalamPaginationState } from "../extensions/QalamPagination";
@@ -358,6 +358,79 @@ function constrainPictureDrag(w: number, h: number, shift: boolean): { w: number
   if (!shift) return { w, h };
   const size = Math.max(Math.abs(w), Math.abs(h));
   return { w: (w < 0 ? -1 : 1) * size, h: (h < 0 ? -1 : 1) * size };
+}
+
+export type FrameExclusionCacheEntry = {
+  key: string;
+  exclusions: readonly RunAroundRect[];
+};
+
+type ExclusionCacheFrame = StudioFrame & { textShape?: string };
+
+function targetExclusionKey(frame: ExclusionCacheFrame): string {
+  return `${frame.page}|${frame.xMm}|${frame.yMm}|${frame.wMm}|${frame.hMm}|${frame.angle1Deg ?? 0}|${frame.ignoreTextWrap === true ? 1 : 0}`;
+}
+
+function wrappingExclusionKey(frame: ExclusionCacheFrame): string {
+  return [
+    frame.id,
+    frame.page,
+    frame.kind,
+    frame.textShape ?? "",
+    frame.roundnessMm ?? "",
+    frame.angle1Deg ?? 0,
+    frame.xMm,
+    frame.yMm,
+    frame.wMm,
+    frame.hMm,
+    frame.runAround === true ? 1 : 0,
+    frame.runAroundSide ?? "",
+    frame.runAroundLeftMm ?? "",
+    frame.runAroundRightMm ?? "",
+    frame.runAroundTopMm ?? "",
+    frame.runAroundBottomMm ?? "",
+  ].join("|");
+}
+
+/**
+ * Computes and memoizes per-text-frame Run Around exclusions, reusing array
+ * identities across renders unless target geometry or affecting wrappers change.
+ */
+export function computeMemoizedFrameExclusions(
+  frames: readonly ExclusionCacheFrame[],
+  runAroundComposition: RunAroundCompositionSettings | undefined,
+  cache: Map<string, FrameExclusionCacheEntry>,
+): Map<string, readonly RunAroundRect[]> {
+  const onlyBeneath = runAroundComposition?.textWrapOnlyAffectsTextBeneath === true;
+  const wrapKeyById = new Map<string, string>();
+  const wrappingSignature = (frame: ExclusionCacheFrame): string => {
+    let sig = wrapKeyById.get(frame.id);
+    if (sig === undefined) {
+      sig = wrappingExclusionKey(frame);
+      wrapKeyById.set(frame.id, sig);
+    }
+    return sig;
+  };
+  const next = new Map<string, readonly RunAroundRect[]>();
+  const liveTextIds = new Set<string>();
+  for (const frame of frames) {
+    if (frame.kind !== "text") continue;
+    liveTextIds.add(frame.id);
+    const wrapping = wrappingFramesForTarget(frames, frame.id, runAroundComposition);
+    const key = `${targetExclusionKey(frame)}#${onlyBeneath ? 1 : 0}#${wrapping.map(wrappingSignature).join(";")}`;
+    const cached = cache.get(frame.id);
+    if (cached && cached.key === key) {
+      next.set(frame.id, cached.exclusions);
+      continue;
+    }
+    const exclusions = runAroundFrameExclusionsPx(frame, wrapping);
+    cache.set(frame.id, { key, exclusions });
+    next.set(frame.id, exclusions);
+  }
+  for (const id of cache.keys()) {
+    if (!liveTextIds.has(id)) cache.delete(id);
+  }
+  return next;
 }
 
 export type StudioObjectLayerHandle = {
@@ -722,6 +795,12 @@ export function StudioObjectLayer({
     onDoubleClickFrame?.(frame);
   };
 
+  const wrapExclusionCacheRef = useRef<Map<string, FrameExclusionCacheEntry>>(new Map());
+  const wrapExclusionsByFrameId = useMemo(
+    () => computeMemoizedFrameExclusions(frames, runAroundComposition, wrapExclusionCacheRef.current),
+    [frames, runAroundComposition],
+  );
+
   return (
     <div
       ref={rootRef}
@@ -1011,7 +1090,7 @@ export function StudioObjectLayer({
               (event.currentTarget.closest("[data-studio-objects]") as HTMLElement | null)?.setPointerCapture(event.pointerId);
             }}
           >
-            <FrameShape frame={frame} width={width} height={height} active={active} editable={tool === "text"} keyboardLayout={keyboardLayout} historyBridge={frameHistoryBridge} wrapExclusions={frame.kind === "text" ? runAroundFrameExclusionsPx(frame, wrappingFramesForTarget(frames, frame.id, runAroundComposition)) : undefined} skipByLeading={runAroundComposition?.skipByLeading === true} onTextFocus={() => setSelected([])} onText={(next, edit) => { const current = framesRef.current.find((item) => item.id === frame.id); updateFrame(frame.id, current ? paragraphTextPatch(current, next, edit) : { text: next }); }} onRestore={(snap) => updateFrame(frame.id, snap)} onStyle={(patch) => updateFrame(frame.id, frame.singleLine && patch.typography ? { ...patch, hMm: singleLineOuterHeightMm(patch.typography) } : patch)} />
+            <FrameShape frame={frame} width={width} height={height} active={active} editable={tool === "text"} keyboardLayout={keyboardLayout} historyBridge={frameHistoryBridge} wrapExclusions={frame.kind === "text" ? wrapExclusionsByFrameId.get(frame.id) : undefined} skipByLeading={runAroundComposition?.skipByLeading === true} onTextFocus={() => setSelected([])} onText={(next, edit) => { const current = framesRef.current.find((item) => item.id === frame.id); updateFrame(frame.id, current ? paragraphTextPatch(current, next, edit) : { text: next }); }} onRestore={(snap) => updateFrame(frame.id, snap)} onStyle={(patch) => updateFrame(frame.id, frame.singleLine && patch.typography ? { ...patch, hMm: singleLineOuterHeightMm(patch.typography) } : patch)} />
             {isPictureBox(frame.kind) && !frame.imageSrc ? (
               <svg
                 data-studio-picture-hit={frame.kind}

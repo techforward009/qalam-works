@@ -1555,12 +1555,234 @@ function runAroundEngineFactory() {
     const selector = contentHeightPx > 0
       ? `p, h1, h2, h3, h4, li, table, figure.qalam-document-image, [data-resize-container][data-image-float], ${breakSelector}`
       : "p, h1, h2, h3, h4, li, figure.qalam-document-image, [data-resize-container][data-image-float]";
+    const elements = Array.from(root.querySelectorAll<HTMLElement>(selector));
+    const inlineTags = " SPAN STRONG EM B I A U S SUB SUP MARK FONT CITE ABBR CODE SMALL BDI BDO Q ";
+    const pointAt = (nodes: Text[], index: number) => {
+      if (nodes.length === 1) {
+        return { node: nodes[0], offset: Math.max(0, Math.min(nodes[0].data.length, index)) };
+      }
+      let cursor = 0;
+      for (let nodeIndex = 0; nodeIndex < nodes.length; nodeIndex += 1) {
+        const len = nodes[nodeIndex].data.length;
+        if (index < cursor + len || nodeIndex === nodes.length - 1) {
+          return { node: nodes[nodeIndex], offset: Math.max(0, Math.min(len, index - cursor)) };
+        }
+        cursor += len;
+      }
+      return { node: nodes[0], offset: 0 };
+    };
+    const collectRuns = (blockEl: HTMLElement): Text[][] => {
+      const runs: Text[][] = [];
+      let currentRun: Text[] = [];
+      const flushRun = () => { if (currentRun.length) { runs.push(currentRun); currentRun = []; } };
+      const walkInline = (el: Node) => {
+        const children = el.childNodes;
+        for (let childIndex = 0; childIndex < children.length; childIndex += 1) {
+          const child = children[childIndex];
+          if (child.nodeType === 3) {
+            if ((child as Text).data.length) currentRun.push(child as Text);
+            continue;
+          }
+          if (child.nodeType !== 1) continue;
+          const tag = (child as Element).tagName;
+          if (tag === "BR" || tag === "IMG" || tag === "WBR" || tag === "HR") { flushRun(); continue; }
+          if (inlineTags.indexOf(` ${tag} `) < 0) { flushRun(); walkInline(child); flushRun(); continue; }
+          walkInline(child);
+        }
+      };
+      walkInline(blockEl);
+      flushRun();
+      return runs;
+    };
+    const fontKeyOf = (font: CSSStyleDeclaration): string =>
+      `${font.fontFamily}\n${font.fontSize}\n${font.fontWeight}\n${font.fontStyle}\n${font.letterSpacing}\n${font.wordSpacing}\n${font.fontFeatureSettings || ""}\n${font.fontVariantLigatures || ""}\n${font.textRendering || ""}`;
+    const resolveRunFonts = (run: readonly Text[], blockEl: HTMLElement, blockStyle: CSSStyleDeclaration) => {
+      const seenElFont = new Map<Element, CSSStyleDeclaration>();
+      const fonts: CSSStyleDeclaration[] = [];
+      const fontSigParts: string[] = [blockStyle.direction, blockStyle.textRendering];
+      for (const node of run) {
+        const parent = node.parentElement;
+        let font = blockStyle;
+        if (parent && parent !== blockEl) {
+          const cachedFont = seenElFont.get(parent);
+          if (cachedFont) font = cachedFont;
+          else {
+            font = getComputedStyle(parent);
+            seenElFont.set(parent, font);
+          }
+        }
+        fonts.push(font);
+        fontSigParts.push(fontKeyOf(font));
+        fontSigParts.push(node.data);
+      }
+      return { fonts, cacheKey: fontSigParts.join("\n") };
+    };
+    const buildRunRow = (run: readonly Text[], blockStyle: CSSStyleDeclaration, fonts: readonly CSSStyleDeclaration[]) => {
+      const row = document.createElement("div");
+      row.setAttribute("aria-hidden", "true");
+      row.style.cssText = `white-space:nowrap;direction:${blockStyle.direction};text-align:start;text-rendering:${blockStyle.textRendering};`;
+      const copies: Text[] = [];
+      for (let i = 0; i < run.length; i += 1) {
+        const node = run[i];
+        const font = fonts[i] ?? blockStyle;
+        const span = document.createElement("span");
+        span.style.fontFamily = font.fontFamily;
+        span.style.fontSize = font.fontSize;
+        span.style.fontWeight = font.fontWeight;
+        span.style.fontStyle = font.fontStyle;
+        span.style.letterSpacing = font.letterSpacing;
+        span.style.wordSpacing = font.wordSpacing;
+        if (font.fontFeatureSettings) span.style.fontFeatureSettings = font.fontFeatureSettings;
+        if (font.fontVariantLigatures) span.style.fontVariantLigatures = font.fontVariantLigatures;
+        if (font.textRendering) span.style.textRendering = font.textRendering;
+        span.textContent = node.data;
+        row.appendChild(span);
+        copies.push(span.firstChild as Text);
+      }
+      return { row, copies };
+    };
+    const measureRunWidths = (
+      copies: Text[],
+      joined: string,
+      dirStr: string,
+      fontSize: number,
+      sharedRange: Range,
+    ): { widths: number[]; probePainted: number } => {
+      let probePainted = 0;
+      if (isRotatedHost) {
+        for (const node of copies) {
+          if (!node.data.trim()) continue;
+          sharedRange.setStart(node, 0);
+          sharedRange.setEnd(node, Math.min(1, node.data.length));
+          for (const rect of sharedRange.getClientRects()) probePainted = Math.max(probePainted, rect.height);
+        }
+      }
+      const widths: number[] = [];
+      if (!copies.length || !joined.length) return { widths, probePainted };
+      const bidiRe = dirStr === "ltr"
+        ? /[\u0590-\u08FF\uFB1D-\uFEFF\u200F\u202A-\u202E\u2066-\u2069]/
+        : /[A-Za-z0-9\u200E\u202A-\u202E\u2066-\u2069]/;
+      const hasAnyBidi = bidiRe.test(joined);
+      const maxSpaceAdvance = Math.max(12, fontSize);
+      const maxWordAdvance = Math.max(240, fontSize * 18);
+      const tokens: Array<{ offset: number; end: number; blank: boolean; hasBidi: boolean }> = [];
+      for (let offset = 0; offset < joined.length && tokens.length < 8000;) {
+        const end = wordEnd(joined, offset);
+        const slice = joined.slice(offset, end);
+        tokens.push({
+          offset,
+          end,
+          blank: !slice.trim(),
+          hasBidi: hasAnyBidi ? bidiRe.test(slice) : false,
+        });
+        offset = end;
+      }
+      sharedRange.setStart(copies[0], 0);
+      sharedRange.collapse(true);
+      let startLeft = sharedRange.getBoundingClientRect().left;
+      for (let i = 0; i < tokens.length; i += 1) {
+        const tok = tokens[i];
+        const finish = pointAt(copies, tok.end);
+        sharedRange.setStart(finish.node, finish.offset);
+        sharedRange.collapse(true);
+        const endLeft = sharedRange.getBoundingClientRect().left;
+        const advance = Math.abs(endLeft - startLeft);
+        const reversed = dirStr !== "ltr" ? endLeft > startLeft : endLeft < startLeft;
+        const neighborBidi = tok.hasBidi || (i > 0 && tokens[i - 1].hasBidi) || (i + 1 < tokens.length && tokens[i + 1].hasBidi);
+        const anomalous = reversed
+          || (tok.blank
+            ? (advance <= 0 || advance > maxSpaceAdvance)
+            : (advance <= 0 || advance > maxWordAdvance));
+        if (!neighborBidi && !anomalous) {
+          widths.push(advance);
+        } else {
+          const start = pointAt(copies, tok.offset);
+          sharedRange.setStart(start.node, start.offset);
+          sharedRange.setEnd(finish.node, finish.offset);
+          const rects = [...sharedRange.getClientRects()];
+          let ink = 0;
+          let minLeft = Number.POSITIVE_INFINITY;
+          let maxRight = Number.NEGATIVE_INFINITY;
+          const byLine = new Map<number, { min: number; max: number }>();
+          for (const rect of rects) {
+            if (rect.width <= 0) continue;
+            minLeft = Math.min(minLeft, rect.left);
+            maxRight = Math.max(maxRight, rect.right);
+            const key = Math.round(rect.top);
+            const band = byLine.get(key) ?? { min: rect.left, max: rect.right };
+            band.min = Math.min(band.min, rect.left);
+            band.max = Math.max(band.max, rect.right);
+            byLine.set(key, band);
+          }
+          for (const band of byLine.values()) ink = Math.max(ink, band.max - band.min);
+          const caretOnToken = ink > 0
+            && startLeft >= minLeft - 6 && startLeft <= maxRight + 6
+            && endLeft >= minLeft - 6 && endLeft <= maxRight + 6;
+          widths.push(
+            tok.blank
+              ? (advance > 0 && advance <= maxSpaceAdvance ? advance : ink)
+              : (advance > 0 && caretOnToken ? advance : ink),
+          );
+        }
+        startLeft = endLeft;
+      }
+      return { widths, probePainted };
+    };
+
+    // Batch-measure all unique inline runs across potentially wrapping blocks in ONE
+    // offscreen probe before mutating any paragraph DOM (eliminates N full-DOM relayouts).
+    const runWidthCache = new Map<string, { widths: number[]; probePainted: number }>();
+    const preBatch: Array<{ cacheKey: string; copies: Text[]; joined: string; dirStr: string; fontSize: number }> = [];
+    const preBatchKeys = new Set<string>();
+    const preProbe = document.createElement("div");
+    preProbe.setAttribute("aria-hidden", "true");
+    preProbe.style.cssText = "position:fixed;left:-100000px;top:0;white-space:nowrap;opacity:0;pointer-events:none;";
+    const maxExclLeft = Math.max(...exclusions.map(e => e.right));
+    const minExclLeft = Math.min(...exclusions.map(e => e.left));
+    const minExclTop = Math.min(...exclusions.map(e => e.top));
+    const maxExclBottom = Math.max(...exclusions.map(e => e.bottom));
+    for (const el of elements) {
+      if (!allowInsideFrame && el.closest("[data-pdf-frame-source], [data-print-frame], [data-print-object-page]")) continue;
+      if (el.closest("table") && el.tagName !== "TABLE") continue;
+      if (el.tagName === "LI" && el.querySelector("p, h1, h2, h3, h4")) continue;
+      if (el.tagName === "TABLE" || el.matches("figure.qalam-document-image, [data-resize-container][data-image-float]")) continue;
+      if (contentHeightPx > 0 && el.matches(breakSelector)) continue;
+      const b = localBoxOf(el);
+      if (b.right <= minExclLeft - 20 || b.left >= maxExclLeft + 20) continue;
+      if (b.top - 40 > maxExclBottom || (contentHeightPx === 0 && b.bottom + 40 < minExclTop)) continue;
+      const st = getComputedStyle(el);
+      const runs = collectRuns(el);
+      const fs = parseFloat(st.fontSize) || 16;
+      for (const run of runs) {
+        const joined = run.map(n => n.data).join("");
+        const resolved = resolveRunFonts(run, el, st);
+        if (!preBatchKeys.has(resolved.cacheKey)) {
+          preBatchKeys.add(resolved.cacheKey);
+          const built = buildRunRow(run, st, resolved.fonts);
+          preProbe.appendChild(built.row);
+          preBatch.push({ cacheKey: resolved.cacheKey, copies: built.copies, joined, dirStr: st.direction, fontSize: fs });
+        }
+      }
+    }
+    if (preBatch.length) {
+      document.body.appendChild(preProbe);
+      const batchRange = document.createRange();
+      for (const item of preBatch) {
+        runWidthCache.set(
+          item.cacheKey,
+          measureRunWidths(item.copies, item.joined, item.dirStr, item.fontSize, batchRange),
+        );
+      }
+      preProbe.remove();
+    }
+
     let pageShift = 0;
     let seenContent = false;
     let lastBottomVirtual = 0;
     let forcedPage: number | null = null;
     const imageFloats: Array<{ side: "left" | "right"; left: number; right: number; top: number; bottom: number }> = [];
-    for (const el of root.querySelectorAll<HTMLElement>(selector)) {
+    const liveSampleRange = document.createRange();
+    for (const el of elements) {
       if (!allowInsideFrame && el.closest("[data-pdf-frame-source], [data-print-frame], [data-print-object-page]")) continue;
       if (el.closest("table") && el.tagName !== "TABLE") continue;
       if (el.tagName === "LI" && el.querySelector("p, h1, h2, h3, h4")) continue;
@@ -1632,121 +1854,45 @@ function runAroundEngineFactory() {
       }
       const glyphs: Array<{ pos: number; width: number; node: Text; offset: number; space?: boolean }> = [];
       let painted = 0;
-      const inlineTags = " SPAN STRONG EM B I A U S SUB SUP MARK FONT CITE ABBR CODE SMALL BDI BDO Q ";
-      const runs: Text[][] = [];
-      let currentRun: Text[] = [];
-      const flushRun = () => { if (currentRun.length) { runs.push(currentRun); currentRun = []; } };
-      const walkInline = (el: Node) => {
-        const children = el.childNodes;
-        for (let childIndex = 0; childIndex < children.length; childIndex += 1) {
-          const child = children[childIndex];
-          if (child.nodeType === 3) {
-            if ((child as Text).data.length) currentRun.push(child as Text);
-            continue;
-          }
-          if (child.nodeType !== 1) continue;
-          const tag = (child as Element).tagName;
-          if (tag === "BR" || tag === "IMG" || tag === "WBR" || tag === "HR") { flushRun(); continue; }
-          if (inlineTags.indexOf(` ${tag} `) < 0) { flushRun(); walkInline(child); flushRun(); continue; }
-          walkInline(child);
-        }
-      };
-      walkInline(block);
-      flushRun();
+      const runs = collectRuns(block);
       const fallbackWidth = (parseFloat(style.fontSize) || 16) * 0.5;
-      const pointAt = (nodes: Text[], index: number) => {
-        let cursor = 0;
-        for (let nodeIndex = 0; nodeIndex < nodes.length; nodeIndex += 1) {
-          const len = nodes[nodeIndex].data.length;
-          if (index < cursor + len || nodeIndex === nodes.length - 1) {
-            return { node: nodes[nodeIndex], offset: Math.max(0, Math.min(len, index - cursor)) };
-          }
-          cursor += len;
-        }
-        return { node: nodes[0], offset: 0 };
-      };
       for (const run of runs) {
         if (glyphs.length >= 8000) break;
         const joined = run.map(node => node.data).join("");
-        const probe = document.createElement("div");
-        probe.setAttribute("aria-hidden", "true");
-        // Always measure in an offscreen nowrap probe so text-align:justify on the
-        // live paragraph never inflates space widths during Run Around planning.
-        probe.style.cssText = `position:fixed;left:-100000px;top:0;white-space:nowrap;opacity:0;pointer-events:none;direction:${style.direction};text-align:start;text-rendering:${style.textRendering};`;
-        const copies: Text[] = [];
-        for (const node of run) {
-          const font = node.parentElement ? getComputedStyle(node.parentElement) : style;
-          const span = document.createElement("span");
-          span.style.fontFamily = font.fontFamily;
-          span.style.fontSize = font.fontSize;
-          span.style.fontWeight = font.fontWeight;
-          span.style.fontStyle = font.fontStyle;
-          span.style.letterSpacing = font.letterSpacing;
-          span.style.wordSpacing = font.wordSpacing;
-          if (font.fontFeatureSettings) span.style.fontFeatureSettings = font.fontFeatureSettings;
-          if (font.fontVariantLigatures) span.style.fontVariantLigatures = font.fontVariantLigatures;
-          if (font.textRendering) span.style.textRendering = font.textRendering;
-          span.textContent = node.data;
-          probe.appendChild(span);
-          copies.push(span.firstChild as Text);
+        const resolved = resolveRunFonts(run, block, style);
+        let measured = runWidthCache.get(resolved.cacheKey);
+        if (!measured) {
+          const built = buildRunRow(run, style, resolved.fonts);
+          const singleProbe = document.createElement("div");
+          singleProbe.setAttribute("aria-hidden", "true");
+          singleProbe.style.cssText = "position:fixed;left:-100000px;top:0;white-space:nowrap;opacity:0;pointer-events:none;";
+          singleProbe.appendChild(built.row);
+          document.body.appendChild(singleProbe);
+          measured = measureRunWidths(built.copies, joined, style.direction, parseFloat(style.fontSize) || 16, liveSampleRange);
+          singleProbe.remove();
+          runWidthCache.set(resolved.cacheKey, measured);
         }
-        document.body.appendChild(probe);
-        const sampleNodes = isRotatedHost ? copies : run;
-        const sampleScale = isRotatedHost ? 1 : scale;
-        for (const node of sampleNodes) {
-          if (!node.data.trim()) continue;
-          const sample = document.createRange();
-          sample.setStart(node, 0);
-          sample.setEnd(node, Math.min(1, node.data.length));
-          for (const rect of sample.getClientRects()) painted = Math.max(painted, rect.height / sampleScale);
+        if (isRotatedHost) {
+          painted = Math.max(painted, measured.probePainted);
+        } else {
+          for (const node of run) {
+            if (!node.data.trim()) continue;
+            liveSampleRange.setStart(node, 0);
+            liveSampleRange.setEnd(node, Math.min(1, node.data.length));
+            for (const rect of liveSampleRange.getClientRects()) painted = Math.max(painted, rect.height / scale);
+          }
         }
+        let unit = 0;
         for (let offset = 0; offset < joined.length && glyphs.length < 8000;) {
           const end = wordEnd(joined, offset);
-          const start = pointAt(copies, offset);
-          const finish = pointAt(copies, end);
-          const range = document.createRange();
-          range.setStart(start.node, start.offset);
-          range.setEnd(finish.node, finish.offset);
-          const rects = [...range.getClientRects()];
-          let ink = 0;
-          let minLeft = Number.POSITIVE_INFINITY;
-          let maxRight = Number.NEGATIVE_INFINITY;
-          const byLine = new Map<number, { min: number; max: number }>();
-          for (const rect of rects) {
-            if (rect.width <= 0) continue;
-            minLeft = Math.min(minLeft, rect.left);
-            maxRight = Math.max(maxRight, rect.right);
-            const key = Math.round(rect.top);
-            const band = byLine.get(key) ?? { min: rect.left, max: rect.right };
-            band.min = Math.min(band.min, rect.left);
-            band.max = Math.max(band.max, rect.right);
-            byLine.set(key, band);
-          }
-          for (const band of byLine.values()) ink = Math.max(ink, band.max - band.min);
-          const startCaret = range.cloneRange();
-          startCaret.collapse(true);
-          const endCaret = range.cloneRange();
-          endCaret.collapse(false);
-          const startLeft = startCaret.getBoundingClientRect().left;
-          const endLeft = endCaret.getBoundingClientRect().left;
-          const advance = Math.abs(endLeft - startLeft);
           const live = pointAt(run, offset);
           const slice = joined.slice(offset, end);
           const blank = !slice.trim();
-          // At RTL/LTR bidi boundaries, collapsed caret positions can jump across the
-          // entire opposite-direction run (even backwards, e.g. end of "2026" in RTL),
-          // and zero-width Nastaliq spaces (ink=0) before an LTR run can report a huge advance.
-          const maxSpaceAdvance = Math.max(12, parseFloat(style.fontSize) || 16);
-          const caretOnToken = ink > 0
-            && startLeft >= minLeft - 6 && startLeft <= maxRight + 6
-            && endLeft >= minLeft - 6 && endLeft <= maxRight + 6;
-          const shaped = blank
-            ? (advance > 0 && advance <= maxSpaceAdvance ? advance : ink)
-            : (advance > 0 && caretOnToken ? advance : ink);
+          const shaped = measured.widths[unit] ?? 0;
           glyphs.push({ pos: glyphs.length, width: shaped > 0 ? Math.round(shaped * 100) / 100 : (blank ? 0 : fallbackWidth), node: live.node, offset: live.offset, space: blank });
           offset = end;
+          unit += 1;
         }
-        probe.remove();
       }
       lineHeight = resolveRunAroundLinePitch(cssLineHeight, painted, fallbackLineHeight);
       const verticalOverhang = painted > lineHeight + 0.5 ? (painted - lineHeight) / 2 : 0;
