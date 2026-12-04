@@ -51,29 +51,35 @@ async function measure(page: Page, frameId: string) {
     let over = 0;
     const overlaps: Array<{ word: string; left: number; right: number; top: number; bottom: number }> = [];
     let fullLine = false;
-    const bands = new Map<number, DOMRect[]>();
+    const bands: Array<{ top: number; bottom: number; rects: DOMRect[] }> = [];
     const walker = document.createTreeWalker(paragraph, NodeFilter.SHOW_TEXT);
     for (let node = walker.nextNode() as Text | null; node; node = walker.nextNode() as Text | null) {
       if (node.parentElement?.closest("[data-studio-frame-id], [data-run-around-gap], [data-run-around-space]")) continue;
-      let cursor = 0;
       const text = node.data;
-      while (cursor < text.length) {
-        const found = samples.find(word => text.startsWith(word, cursor));
-        if (!found) { cursor += 1; continue; }
+      const matcher = /\S+/g;
+      let match: RegExpExecArray | null;
+      while ((match = matcher.exec(text))) {
+        const found = match[0];
         const range = document.createRange();
-        range.setStart(node, cursor);
-        range.setEnd(node, cursor + found.length);
+        range.setStart(node, match.index);
+        range.setEnd(node, match.index + found.length);
         // Use each painted line fragment, not the union bounding box. A bidi
         // Range can span both sides of a Run Around hole; its union includes
         // the empty hole and falsely reports ink over the object.
         const rects = [...range.getClientRects()].filter(rect => rect.width >= 2 && rect.height >= 2);
-        cursor += found.length;
         for (const rect of rects) {
           if (samples.some(sample => found.startsWith(sample))) wordWidths.push(rect.width);
-          const key = Math.round(rect.top / 2);
-          const band = bands.get(key) ?? [];
-          band.push(rect);
-          bands.set(key, band);
+          const existing = bands.find(b => {
+            const overlap = Math.min(b.bottom, rect.bottom) - Math.max(b.top, rect.top);
+            return overlap > Math.min(b.bottom - b.top, rect.bottom - rect.top) * 0.4;
+          });
+          if (existing) {
+            existing.rects.push(rect);
+            existing.top = Math.min(existing.top, rect.top);
+            existing.bottom = Math.max(existing.bottom, rect.bottom);
+          } else {
+            bands.push({ top: rect.top, bottom: rect.bottom, rects: [rect] });
+          }
           const crosses = rect.bottom > frame.top + 2 && rect.top < frame.bottom - 2;
           if (!crosses) continue;
           if (rect.right <= frame.left + 1) left = true;
@@ -92,7 +98,7 @@ async function measure(page: Page, frameId: string) {
       }
     }
     const column = paragraph.getBoundingClientRect();
-    for (const band of bands.values()) {
+    for (const { rects: band } of bands) {
       const ordered = [...band].sort((a, b) => a.left - b.left);
       const beside = ordered.some(rect => rect.bottom > frame.top + 2 && rect.top < frame.bottom - 2);
       const below = ordered.every(rect => rect.top >= frame.bottom - 2);
