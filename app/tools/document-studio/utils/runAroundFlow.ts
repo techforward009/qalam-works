@@ -902,19 +902,28 @@ function runAroundEngineFactory() {
       const fill = lock && !packedFallback;
       if (fill) {
         const measuredSpacings = layout.pieces.map(piece => segmentJustify(widths, spaceAt, piece));
-        // A line split by an object is still one typographic line. Derive its
-        // shared word-space from complete lanes (3+ words), not a narrow
-        // one/two-word sliver that would otherwise force excessive expansion.
+        // Complete lanes (3+ words) are independent physical areas. Sharing
+        // the tightest complete lane's spacing across them leaves a wider lane
+        // short of its inner edge after the object moves. Keep full lanes at
+        // their own measured spacing, while short one/two-word slivers continue
+        // to share the complete-lane spacing so they do not expand unnaturally.
         const completeLaneSpacings = measuredSpacings.filter((spacing, index) =>
           spacing.spaces > 0 && wordCount(spaceAt, layout.pieces[index].from, layout.pieces[index].to) > 2,
         );
         const commonWordSpacing = completeLaneSpacings.length
           ? Math.min(...completeLaneSpacings.map(spacing => spacing.wordSpacing))
           : 0;
-        const pieceSpacings = measuredSpacings.map(spacing => ({
-          ...spacing,
-          wordSpacing: spacing.spaces > 0 ? Math.min(spacing.wordSpacing, commonWordSpacing) : 0,
-        }));
+        const pieceSpacings = measuredSpacings.map((spacing, index) => {
+          const completeLane = wordCount(spaceAt, layout.pieces[index].from, layout.pieces[index].to) > 2;
+          return {
+            ...spacing,
+            wordSpacing: completeLane
+              ? spacing.wordSpacing
+              : spacing.spaces > 0 && completeLaneSpacings.length
+                ? Math.min(spacing.wordSpacing, commonWordSpacing)
+                : 0,
+          };
+        });
         for (let i = 0; i < layout.pieces.length - 1; i++) {
           const a = layout.pieces[i];
           const b = layout.pieces[i + 1];

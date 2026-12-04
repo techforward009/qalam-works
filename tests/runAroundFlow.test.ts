@@ -940,6 +940,127 @@ describe("run-around line splitting", () => {
         expect(flow.endY ?? 0).toBeGreaterThan(boxRect.bottom);
       }
     });
+
+    const makeGlyphs = (words: number[], spaceWidth = 4) => {
+      const glyphs: Array<{ pos: number; width: number; space?: boolean }> = [];
+      words.forEach((width, index) => {
+        if (index) glyphs.push({ pos: glyphs.length + 1, width: spaceWidth, space: true });
+        glyphs.push({ pos: glyphs.length + 1, width });
+      });
+      return glyphs;
+    };
+
+    it("justifies unequal complete lanes independently in RTL and LTR while keeping gaps flush", () => {
+      // Lane A: 3 x 54 + 2 x 4 = 170px in 200px => (30 - 2) / 2 = 14px/space.
+      // Lane B: 3 x 48 + 2 x 4 = 152px in 160px => (8 - 2) / 2 = 3px/space.
+      const rtlFlow = { align: "justify" as const, segments: [] as Array<{ from: number; to: number; width: number; wordSpacing: number; edge: "left" | "right" }> };
+      const rtlWidgets = planRunAroundWidgets(
+        makeGlyphs([48, 48, 48, 54, 54, 54, 80, 80]),
+        0,
+        12,
+        () => ({ left: 0, right: 440 }),
+        [{ left: 200, right: 280, top: -2, bottom: 11 }],
+        "rtl",
+        rtlFlow,
+      );
+      expect(rtlFlow.segments.map(s => ({ edge: s.edge, wordSpacing: s.wordSpacing }))).toEqual([
+        { edge: "right", wordSpacing: 3 },
+        { edge: "left", wordSpacing: 14 },
+      ]);
+      // Rendered right lane (152 + 2*3 + 4 trailing space = 162px) leaves 440 - 162 - 200 = 78px to left lane right edge.
+      expect(rtlWidgets.find(w => w.kind === "gap" && w.side === -4)?.size).toBeCloseTo(78, 5);
+
+      const ltrFlow = { align: "justify" as const, segments: [] as Array<{ from: number; to: number; width: number; wordSpacing: number; edge: "left" | "right" }> };
+      const ltrWidgets = planRunAroundWidgets(
+        makeGlyphs([54, 54, 54, 48, 48, 48, 80, 80]),
+        0,
+        12,
+        () => ({ left: 0, right: 440 }),
+        [{ left: 200, right: 280, top: -2, bottom: 11 }],
+        "ltr",
+        ltrFlow,
+      );
+      expect(ltrFlow.segments.map(s => ({ edge: s.edge, wordSpacing: s.wordSpacing }))).toEqual([
+        { edge: "left", wordSpacing: 14 },
+        { edge: "right", wordSpacing: 3 },
+      ]);
+      // Rendered left lane (170 + 2*14 + 4 trailing space = 202px) leaves 280 - 202 = 78px to right lane left edge.
+      expect(ltrWidgets.find(w => w.kind === "gap" && w.side === -4)?.size).toBeCloseTo(78, 5);
+    });
+
+    it("clamps a two-word sliver to the complete lane spacing and leaves one-word or all-sliver lanes packed", () => {
+      // Complete right lane [240, 440] (200px): 3 x 58 + 8 = 182px => (18 - 2) / 2 = 8px/space.
+      // Two-word sliver left lane [0, 160] (160px): 2 x 48 + 4 = 100px => raw 58px, clamped to 8px.
+      const sliverFlow = { align: "justify" as const, segments: [] as Array<{ from: number; to: number; width: number; wordSpacing: number; edge: "left" | "right" }> };
+      planRunAroundWidgets(
+        makeGlyphs([58, 58, 58, 48, 48, 100, 100]),
+        0,
+        12,
+        () => ({ left: 0, right: 440 }),
+        [{ left: 160, right: 240, top: -2, bottom: 11 }],
+        "rtl",
+        sliverFlow,
+      );
+      expect(sliverFlow.segments.map(s => ({ edge: s.edge, wordSpacing: s.wordSpacing }))).toEqual([
+        { edge: "right", wordSpacing: 8 },
+        { edge: "left", wordSpacing: 8 },
+      ]);
+
+      // One-word left lane stays packed (wordSpacing = 0, no left segment) while right complete lane justifies.
+      const oneWordFlow = { align: "justify" as const, segments: [] as Array<{ from: number; to: number; width: number; wordSpacing: number; edge: "left" | "right" }> };
+      const oneWordWidgets = planRunAroundWidgets(
+        makeGlyphs([58, 58, 58, 100, 100, 100]),
+        0,
+        12,
+        () => ({ left: 0, right: 440 }),
+        [{ left: 160, right: 240, top: -2, bottom: 11 }],
+        "rtl",
+        oneWordFlow,
+      );
+      expect(oneWordFlow.segments.map(s => ({ edge: s.edge, wordSpacing: s.wordSpacing }))).toEqual([
+        { edge: "right", wordSpacing: 8 },
+      ]);
+      expect(oneWordWidgets.find(w => w.kind === "gap" && w.side === -4)?.size).toBeCloseTo(78, 5);
+
+      // Two 2-word slivers with no complete (3+ word) lane remain packed.
+      const bothSliverFlow = { align: "justify" as const, segments: [] as Array<{ from: number; to: number; width: number; wordSpacing: number; edge: "left" | "right" }> };
+      planRunAroundWidgets(
+        makeGlyphs([45, 45, 45, 45, 120, 120]),
+        0,
+        12,
+        () => ({ left: 0, right: 400 }),
+        [{ left: 150, right: 250, top: -2, bottom: 11 }],
+        "rtl",
+        bothSliverFlow,
+      );
+      expect(bothSliverFlow.segments).toEqual([]);
+    });
+
+    it("justifies three complete lanes independently across two objects and absorbs capped slack in inter-lane gaps", () => {
+      // Lane 0 [530, 690] (160px): 32 + 4 + 32 + 4 + 84 = 156px -> (4 - 2) / 2 = 1px/space.
+      // Lane 1 [350, 470] (120px): 3 x 9 + 8 = 35px -> raw 41.5px -> capped at 40px/space (5px slack after cap).
+      // Lane 2 [0, 290] (290px): 3 x 90 + 8 = 278px -> (12 - 2) / 2 = 5px/space.
+      const flow: { align: "justify"; endY?: number; segments: Array<{ from: number; to: number; width: number; wordSpacing: number; edge: "left" | "right" }> } = { align: "justify", segments: [] };
+      const widgets = planRunAroundWidgets(
+        makeGlyphs([32, 32, 84, 9, 9, 9, 90, 90, 90, 160, 160]),
+        0,
+        12,
+        () => ({ left: 0, right: 690 }),
+        [
+          { left: 290, right: 350, top: -2, bottom: 11 },
+          { left: 470, right: 530, top: -2, bottom: 11 },
+        ],
+        "rtl",
+        flow,
+      );
+      expect(flow.segments.map(s => s.wordSpacing)).toEqual([1, 40, 5]);
+      const gaps = widgets.filter(w => w.kind === "gap" && w.side === -4).map(w => w.size);
+      expect(gaps).toHaveLength(2);
+      expect(gaps[0]).toBeCloseTo(58, 5);
+      // Capped Lane 1 renders 35 + 80 + 4 = 119px, leaving (470 - 119) - 290 = 61px to Lane 2.
+      expect(gaps[1]).toBeCloseTo(61, 5);
+      expect(flow.endY ?? 0).toBeGreaterThan(11);
+    });
   });
 
   it("still wraps two objects when each gap holds one word", () => {

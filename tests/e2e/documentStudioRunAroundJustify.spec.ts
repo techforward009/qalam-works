@@ -15,7 +15,7 @@ async function open(page: Page) {
   await expect.poll(() => page.evaluate(() => localStorage.getItem("qalam-document-studio-active-document-v1")), { timeout: 20000 }).not.toBeNull();
 }
 
-async function seed(page: Page, align: string, framesToSeed: typeof frames = frames) {
+async function seed(page: Page, align: string, framesToSeed: typeof frames = frames, textValue = line, repeatCount = 24) {
   await page.evaluate(next => {
     const id = localStorage.getItem("qalam-document-studio-active-document-v1")!;
     const map = JSON.parse(localStorage.getItem("qalam-studio-frames-v1") || "{}") as Record<string, unknown>;
@@ -27,12 +27,12 @@ async function seed(page: Page, align: string, framesToSeed: typeof frames = fra
   await page.locator(".ProseMirror").click();
   await page.locator(".ProseMirror").evaluate((root, payload) => {
     const editor = (root as HTMLElement & { editor: { commands: { setContent: (doc: unknown) => void } } }).editor;
-    const content = Array.from({ length: 24 }, () => ({ type: "text", text: payload.line }));
+    const content = Array.from({ length: payload.repeatCount }, () => ({ type: "text", text: payload.textValue }));
     editor.commands.setContent({
       type: "doc",
       content: [{ type: "paragraph", attrs: { dir: "rtl", textAlign: payload.align }, content }],
     });
-  }, { line, align });
+  }, { textValue, align, repeatCount });
   await expect.poll(() => page.locator("[data-run-around-gap]").count(), { timeout: 15000 }).toBeGreaterThan(0);
 }
 
@@ -45,34 +45,41 @@ async function measure(page: Page, frameId: string) {
     const wordWidths: number[] = [];
     const besideGaps: number[] = [];
     const belowGaps: number[] = [];
+    const laneEdgeGaps: Array<{ side: "left" | "right"; words: number; inner: number; outer: number }> = [];
     let left = false;
     let right = false;
     let over = 0;
     const overlaps: Array<{ word: string; left: number; right: number; top: number; bottom: number }> = [];
     let fullLine = false;
-    const bands = new Map<number, DOMRect[]>();
+    const bands: Array<{ top: number; bottom: number; rects: DOMRect[] }> = [];
     const walker = document.createTreeWalker(paragraph, NodeFilter.SHOW_TEXT);
     for (let node = walker.nextNode() as Text | null; node; node = walker.nextNode() as Text | null) {
       if (node.parentElement?.closest("[data-studio-frame-id], [data-run-around-gap], [data-run-around-space]")) continue;
-      let cursor = 0;
       const text = node.data;
-      while (cursor < text.length) {
-        const found = samples.find(word => text.startsWith(word, cursor));
-        if (!found) { cursor += 1; continue; }
+      const matcher = /\S+/g;
+      let match: RegExpExecArray | null;
+      while ((match = matcher.exec(text))) {
+        const found = match[0];
         const range = document.createRange();
-        range.setStart(node, cursor);
-        range.setEnd(node, cursor + found.length);
+        range.setStart(node, match.index);
+        range.setEnd(node, match.index + found.length);
         // Use each painted line fragment, not the union bounding box. A bidi
         // Range can span both sides of a Run Around hole; its union includes
         // the empty hole and falsely reports ink over the object.
         const rects = [...range.getClientRects()].filter(rect => rect.width >= 2 && rect.height >= 2);
-        cursor += found.length;
         for (const rect of rects) {
-          wordWidths.push(rect.width);
-          const key = Math.round(rect.top / 2);
-          const band = bands.get(key) ?? [];
-          band.push(rect);
-          bands.set(key, band);
+          if (samples.some(sample => found.startsWith(sample))) wordWidths.push(rect.width);
+          const existing = bands.find(b => {
+            const overlap = Math.min(b.bottom, rect.bottom) - Math.max(b.top, rect.top);
+            return overlap > Math.min(b.bottom - b.top, rect.bottom - rect.top) * 0.4;
+          });
+          if (existing) {
+            existing.rects.push(rect);
+            existing.top = Math.min(existing.top, rect.top);
+            existing.bottom = Math.max(existing.bottom, rect.bottom);
+          } else {
+            bands.push({ top: rect.top, bottom: rect.bottom, rects: [rect] });
+          }
           const crosses = rect.bottom > frame.top + 2 && rect.top < frame.bottom - 2;
           if (!crosses) continue;
           if (rect.right <= frame.left + 1) left = true;
@@ -91,7 +98,7 @@ async function measure(page: Page, frameId: string) {
       }
     }
     const column = paragraph.getBoundingClientRect();
-    for (const band of bands.values()) {
+    for (const { rects: band } of bands) {
       const ordered = [...band].sort((a, b) => a.left - b.left);
       const beside = ordered.some(rect => rect.bottom > frame.top + 2 && rect.top < frame.bottom - 2);
       const below = ordered.every(rect => rect.top >= frame.bottom - 2);
@@ -103,6 +110,21 @@ async function measure(page: Page, frameId: string) {
       ];
       for (const group of groups) {
         const row = [...group].sort((a, b) => a.left - b.left);
+        if (beside && row.length >= 3) {
+          const minLeft = Math.min(...row.map(rect => rect.left));
+          const maxRight = Math.max(...row.map(rect => rect.right));
+          const midpoint = (minLeft + maxRight) / 2;
+          if (midpoint >= frame.right) laneEdgeGaps.push({
+            side: "right", words: row.length,
+            inner: Math.max(0, minLeft - frame.right),
+            outer: Math.max(0, column.right - maxRight),
+          });
+          else if (midpoint <= frame.left) laneEdgeGaps.push({
+            side: "left", words: row.length,
+            inner: Math.max(0, frame.left - maxRight),
+            outer: Math.max(0, minLeft - column.left),
+          });
+        }
         for (let index = 1; index < row.length; index += 1) {
           const gap = row[index].left - row[index - 1].right;
           if (gap < 0 || gap > 80) continue;
@@ -126,6 +148,7 @@ async function measure(page: Page, frameId: string) {
       fullLine,
       maxBeside: besideGaps.length ? Math.max(...besideGaps) : 0,
       maxBelow: belowGaps.length ? Math.max(...belowGaps) : 0,
+      laneEdgeGaps,
       widest,
       narrowest,
       modelFrame: (() => {
@@ -225,6 +248,48 @@ test("holds justified story text still during object drag and reflows only after
   const afterReload = await measure(page, "pic-justify");
   expect(moved?.over ?? 0, JSON.stringify({ initialLayout, afterDrop: moved, afterReload, frame: await page.locator('[data-studio-frame-id="pic-justify"]').boundingBox() })).toBeLessThanOrEqual(initialLayout?.over ?? 0);
   expect(afterReload?.over ?? 0, JSON.stringify({ initialLayout, afterReload })).toBeLessThanOrEqual(initialLayout?.over ?? 0);
+});
+
+test("keeps both justified lanes flush with Run Around clearances after horizontal object movement", async ({ page }) => {
+  test.setTimeout(120000);
+  await open(page);
+  const tallPicture = {
+    ...frames[0], id: "pic-justify", xMm: 80.54, yMm: 13.02, wMm: 43.6, hMm: 116.2,
+    runAroundLeftMm: 2.5, runAroundRightMm: 2.5, runAroundTopMm: 1.5, runAroundBottomMm: 1.5,
+  };
+  await seed(page, "justify", [tallPicture], PARITY_URDU.repeat(4), 1);
+  await expect(page.locator('[data-run-around-justify="true"]')).toHaveCount(1);
+  const initial = await measure(page, "pic-justify");
+  expect(initial, JSON.stringify(initial)).toBeTruthy();
+  expect(initial!.laneEdgeGaps.some(gap => gap.side === "left"), JSON.stringify(initial!.laneEdgeGaps)).toBe(true);
+  expect(initial!.laneEdgeGaps.some(gap => gap.side === "right"), JSON.stringify(initial!.laneEdgeGaps)).toBe(true);
+
+  const picture = page.locator('[data-studio-frame-id="pic-justify"]');
+  await page.locator('[data-studio-tool-button="select"]').click();
+  const start = await picture.boundingBox();
+  expect(start).toBeTruthy();
+  const x = start!.x + start!.width / 2;
+  const y = start!.y + start!.height / 2;
+  await page.mouse.move(x, y);
+  await page.mouse.down();
+  await page.mouse.move(x - 38, y, { steps: 8 });
+  await page.mouse.up();
+  await expect.poll(async () => (await picture.boundingBox())?.x ?? start!.x, { timeout: 10000 })
+    .toBeLessThan(start!.x - 25);
+  await expect.poll(async () => (await measure(page, "pic-justify"))?.laneEdgeGaps.length ?? 0, { timeout: 15000 })
+    .toBeGreaterThan(8);
+  await page.waitForTimeout(500);
+  const moved = await measure(page, "pic-justify");
+  expect(moved, JSON.stringify(moved)).toBeTruthy();
+  const movedLeft = moved!.laneEdgeGaps.filter(gap => gap.side === "left");
+  const movedRight = moved!.laneEdgeGaps.filter(gap => gap.side === "right");
+  expect(movedLeft.length, JSON.stringify(moved!.laneEdgeGaps)).toBeGreaterThan(3);
+  expect(movedRight.length, JSON.stringify(moved!.laneEdgeGaps)).toBeGreaterThan(3);
+  // 2.5mm clearance is about 9.4 CSS px at this zoom. Allow 4px for
+  // glyph ink metrics but reject the 20–38px unfilled lane seen in Production.
+  expect(Math.max(...movedLeft.map(gap => gap.inner)), JSON.stringify(movedLeft)).toBeLessThan(14);
+  expect(Math.max(...movedRight.map(gap => gap.inner)), JSON.stringify(movedRight)).toBeLessThan(14);
+  expect(moved!.over, JSON.stringify(moved)).toBe(0);
 });
 
 test("justified Urdu keeps word spacing beside image and text boxes", async ({ page }) => {
