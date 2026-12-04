@@ -11,6 +11,7 @@ import type { PresetId } from "./publishingPresets";
 import { isValidPresetId } from "./publishingPresets";
 
 import { migrateLeading, parseLeading, type Leading } from "./leading";
+import type { RunAroundCompositionSettings } from "./runAround";
 
 export type PageNumberMode = "none" | "current" | "current-total";
 export type HeaderMode = "auto-title" | "custom";
@@ -51,6 +52,8 @@ export interface DocumentStudioSettings {
     footerText: string;
     pageNumbers: PageNumberMode;
   };
+  /** Optional document-level Run Around composition controls. Absent defaults to both false. */
+  runAround?: RunAroundCompositionSettings;
 }
 
 export const SETTINGS_STORAGE_KEY = "qalam-document-studio-settings-v1";
@@ -284,6 +287,19 @@ export function parseDocumentSettings(raw: unknown): DocumentStudioSettings {
       ? hfIn.pageNumbers
       : defaults.headerFooter.pageNumbers;
 
+  const raIn =
+    o.runAround && typeof o.runAround === "object" && !Array.isArray(o.runAround)
+      ? (o.runAround as Record<string, unknown>)
+      : null;
+  const runAround: RunAroundCompositionSettings | undefined = raIn
+    ? {
+        ...(typeof raIn.skipByLeading === "boolean" ? { skipByLeading: raIn.skipByLeading } : {}),
+        ...(typeof raIn.textWrapOnlyAffectsTextBeneath === "boolean"
+          ? { textWrapOnlyAffectsTextBeneath: raIn.textWrapOnlyAffectsTextBeneath }
+          : {}),
+      }
+    : undefined;
+
   return {
     version: 1,
     presetId,
@@ -331,6 +347,7 @@ export function parseDocumentSettings(raw: unknown): DocumentStudioSettings {
       footerText: typeof hfIn.footerText === "string" ? hfIn.footerText.slice(0, 200) : "",
       pageNumbers,
     },
+    ...(runAround && Object.keys(runAround).length > 0 ? { runAround } : {}),
   };
 }
 

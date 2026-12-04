@@ -5,7 +5,7 @@ import type { DocumentViewMode } from "./documentView";
 import { isParagraphAlignList } from "./paragraphAlign";
 import { normalizeSafeHex } from "./studioColors";
 import { isValidBorderPattern } from "./borderPatterns";
-import { validRunAroundFields } from "./runAround";
+import { validRunAroundComposition, validRunAroundFields } from "./runAround";
 
 export const QPG_FILE_ACCEPT = ".qpg,.inp,.txt,.docx";
 export const QPG_MIME_TYPE = "application/octet-stream";
@@ -43,7 +43,7 @@ export function serializeQpg(document: QpgDocument): string {
   return JSON.stringify({ format: QPG_FORMAT, version: QPG_VERSION, ...document, frames: document.frames.map(copyQpgFrame) });
 }
 
-const QPG_FRAME_KEYS = ["id", "kind", "page", "xMm", "yMm", "wMm", "hMm", "flip", "text", "typography", "textColor", "textAlign", "paragraphAligns", "singleLine", "imageSrc", "imageName", "imageNaturalW", "imageNaturalH", "imageXMm", "imageYMm", "imageWMm", "imageHMm", "locked", "dontPrint", "template", "roundnessMm", "angle1Deg", "angle2Deg", "borderPosition", "borderColor", "borderWidthMm", "borderPattern", "backgroundColor", "backgroundHatch", "runAround", "runAroundSide", "runAroundLeftMm", "runAroundRightMm", "runAroundTopMm", "runAroundBottomMm"] as const;
+const QPG_FRAME_KEYS = ["id", "kind", "page", "xMm", "yMm", "wMm", "hMm", "flip", "text", "typography", "textColor", "textAlign", "paragraphAligns", "singleLine", "imageSrc", "imageName", "imageNaturalW", "imageNaturalH", "imageXMm", "imageYMm", "imageWMm", "imageHMm", "locked", "dontPrint", "template", "roundnessMm", "angle1Deg", "angle2Deg", "borderPosition", "borderColor", "borderWidthMm", "borderPattern", "backgroundColor", "backgroundHatch", "runAround", "runAroundSide", "ignoreTextWrap", "runAroundLeftMm", "runAroundRightMm", "runAroundTopMm", "runAroundBottomMm"] as const;
 function copyQpgFrame(frame: StudioFrame): StudioFrame {
   return Object.fromEntries(QPG_FRAME_KEYS.flatMap(key => frame[key] === undefined ? [] : [[key, frame[key]]])) as unknown as StudioFrame;
 }
@@ -53,6 +53,7 @@ function validateQpgDocument(value: unknown): asserts value is QpgDocument {
     !isObject(value.content) || value.content.type !== "doc" || !Array.isArray(value.content.content) ||
     !isObject(value.documentSettings) || value.documentSettings.version !== 1 ||
     !isObject(value.documentSettings.page) || !isObject(value.documentSettings.typography) ||
+    !validRunAroundComposition(value.documentSettings.runAround) ||
     !Array.isArray(value.frames) ||
     !value.frames.every(frame => isObject(frame) && typeof frame.id === "string" &&
       typeof frame.kind === "string" && typeof frame.page === "number" &&

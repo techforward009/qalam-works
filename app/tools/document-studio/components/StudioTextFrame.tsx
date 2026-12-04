@@ -13,6 +13,7 @@ import { mapLatinText, resolveKey, type KeyboardLayout } from "../utils/inpageKe
 import { frameParagraphNavigationSelection } from "../utils/frameParagraphNavigation";
 import type { StudioTextAlign } from "../utils/documentCommands";
 import { applyParagraphAlignment, createFrameHistory, paragraphIndexAt, toolbarParagraphAlign, type FrameAlignSnapshot, type FrameRememberOptions, type ParagraphAlign, type TextEditRange } from "../utils/paragraphAlign";
+import { applyStoryRunAround, type RunAroundRect } from "../utils/runAroundFlow";
 
 export type StudioFrameHistoryBridge = {
   recordFrameEdit: (frameId: string, before: FrameAlignSnapshot, options?: FrameRememberOptions) => void;
@@ -39,10 +40,12 @@ function ParagraphColumn({ parts, aligns, textAlign }: { parts: string[]; aligns
 }
 
 /** A natural-size mirror preserves textarea wrapping even inside a zoom transform. */
-export function StudioTextFrame({ frameId, historyBridge, text, singleLine = false, editable, typography, textColor, textAlign, paragraphAligns, keyboardLayout, onFocus, onText, onRestore, onStyle }: {
+export function StudioTextFrame({ frameId, historyBridge, text, singleLine = false, editable, typography, textColor, textAlign, paragraphAligns, keyboardLayout, wrapExclusions, skipByLeading = false, onFocus, onText, onRestore, onStyle }: {
   frameId?: string; historyBridge?: StudioFrameHistoryBridge;
   text: string; singleLine?: boolean; editable: boolean; typography?: DocumentStudioSettings["typography"];
   keyboardLayout?: KeyboardLayout | null;
+  wrapExclusions?: readonly RunAroundRect[];
+  skipByLeading?: boolean;
   textColor?: string; textAlign?: StudioTextAlign; paragraphAligns?: ParagraphAlign[];
   onFocus: () => void; onText: (text: string, edit?: TextEditRange) => void;
   onRestore: (snap: { text: string; textAlign?: StudioTextAlign | null; paragraphAligns?: ParagraphAlign[] | null }) => void;
@@ -69,7 +72,14 @@ export function StudioTextFrame({ frameId, historyBridge, text, singleLine = fal
   const size = typography?.bodyFontSizePt ?? 12;
   const editorFamily = typography ? getFontById(typography.defaultRtlFontId).editorFamily : "Jameel Noori Nastaleeq";
   const leading = blockLeadingPt({type:"paragraph"},family,typography ?? {bodyFontSizePt:12,lineHeight:1.5},"rtl");
-  const paragraphPaint = !singleLine && Boolean(paragraphAligns?.length);
+  const hasWrap = !singleLine && Boolean(wrapExclusions?.length);
+  const paragraphPaint = !singleLine && (Boolean(paragraphAligns?.length) || hasWrap);
+  const wrapKey = wrapExclusions?.map(ex => `${ex.left.toFixed(1)},${ex.top.toFixed(1)},${ex.right.toFixed(1)},${ex.bottom.toFixed(1)},${ex.wrapSide ?? ""},${ex.shape ?? ""}`).join(";") ?? "";
+  useLayoutEffect(() => {
+    const host = visible.current;
+    if (!host || singleLine) return;
+    applyStoryRunAround(host, wrapExclusions ?? [], "rtl", { skipByLeading, allowInsideFrame: true });
+  }, [text, wrapKey, skipByLeading, singleLine, leading, family, textAlign, paragraphAligns, fontEpoch, paragraphPaint]);
   const parts = text.split("\n");
   const snapshot = useCallback((): FrameAlignSnapshot => {
     const input = ref.current;

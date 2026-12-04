@@ -97,6 +97,7 @@ export function validatePrintFrames(input: unknown): StudioFrame[] {
       ...(f.backgroundHatch !== undefined ? { backgroundHatch: f.backgroundHatch } : {}),
       ...(f.runAround !== undefined ? { runAround: f.runAround } : {}),
       ...(f.runAroundSide !== undefined ? { runAroundSide: f.runAroundSide } : {}),
+      ...(f.ignoreTextWrap !== undefined ? { ignoreTextWrap: f.ignoreTextWrap } : {}),
       ...(f.runAroundLeftMm !== undefined ? { runAroundLeftMm: f.runAroundLeftMm } : {}),
       ...(f.runAroundRightMm !== undefined ? { runAroundRightMm: f.runAroundRightMm } : {}),
       ...(f.runAroundTopMm !== undefined ? { runAroundTopMm: f.runAroundTopMm } : {}),

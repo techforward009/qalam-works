@@ -540,7 +540,7 @@ export async function paginatePdfInk(
   heightMm: number,
   leftMarginMm = 0,
   rightMarginMm = 0,
-  runAround?: { frames: readonly RunAroundBox[]; topMarginMm: number; direction?: "rtl" | "ltr" },
+  runAround?: { frames: readonly RunAroundBox[]; topMarginMm: number; direction?: "rtl" | "ltr"; skipByLeading?: boolean },
 ): Promise<{ lines: number; pages: number; stagingHeight: number; screenshots: number; measurementMs: number }> {
   await page.evaluate(()=>{(window as unknown as {qalamApplyTypographicPreferences?:()=>void}).qalamApplyTypographicPreferences?.();});
   const measurementStarted = Date.now();
@@ -612,11 +612,11 @@ export async function paginatePdfInk(
       new Function("exclusions", "direction", "options", `${program}\nreturn applyStoryRunAround(document.body, exclusions, direction, options);`) as (
         exclusions: RunAroundRect[],
         direction: "rtl" | "ltr",
-        options: { contentHeightPx: number },
+        options: { contentHeightPx: number; skipByLeading?: boolean },
       ) => number,
       exclusions,
       runAround?.direction ?? "rtl",
-      { contentHeightPx: height },
+      { contentHeightPx: height, skipByLeading: runAround?.skipByLeading === true },
     );
   }
   const lines = await page.evaluate(collectInkLines, PDF_MEASUREMENT_LIMITS), total = lines.at(-1)?.frameBottom ?? 0;

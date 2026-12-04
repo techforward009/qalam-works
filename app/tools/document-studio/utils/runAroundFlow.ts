@@ -56,6 +56,7 @@ export interface RtlLineLayout {
 
 /** Object-box fields the screen wrap needs. Rectangular boxes only. */
 export interface RunAroundBox {
+  id?: string;
   page: number;
   xMm: number;
   yMm: number;
@@ -68,6 +69,7 @@ export interface RunAroundBox {
   dontPrint?: boolean;
   runAround?: boolean;
   runAroundSide?: RunAroundSideMode;
+  ignoreTextWrap?: boolean;
   runAroundLeftMm?: number;
   runAroundRightMm?: number;
   runAroundTopMm?: number;
@@ -173,6 +175,42 @@ export function runAroundContentExclusionPx(
   };
 }
 
+/**
+ * Exclusions from `wrappingFrames` translated into a floating text frame's local
+ * pixel coordinates (origin = target frame's top-left border box). Only frames
+ * whose exclusion intersects the target frame's bounds are returned.
+ */
+export function runAroundFrameExclusionsPx(
+  targetFrame: Pick<RunAroundBox, "page" | "xMm" | "yMm" | "wMm" | "hMm">,
+  wrappingFrames: readonly RunAroundBox[],
+): RunAroundRect[] {
+  if (![targetFrame.xMm, targetFrame.yMm, targetFrame.wMm, targetFrame.hMm].every(finite)) return [];
+  if (!(targetFrame.wMm > 0) || !(targetFrame.hMm > 0)) return [];
+  const frameW = targetFrame.wMm * PX_PER_MM;
+  const frameH = targetFrame.hMm * PX_PER_MM;
+  const results: RunAroundRect[] = [];
+  for (const frame of wrappingFrames) {
+    if (frame.page !== targetFrame.page) continue;
+    const mm = runAroundExclusionMm(frame);
+    if (!mm) continue;
+    const left = (mm.left - targetFrame.xMm) * PX_PER_MM;
+    const right = (mm.right - targetFrame.xMm) * PX_PER_MM;
+    const top = (mm.top - targetFrame.yMm) * PX_PER_MM;
+    const bottom = (mm.bottom - targetFrame.yMm) * PX_PER_MM;
+    if (right <= 0 || left >= frameW || bottom <= 0 || top >= frameH) continue;
+    results.push({
+      left,
+      right,
+      top,
+      bottom,
+      ...(mm.shape ? { shape: mm.shape, contourTop: top, contourBottom: bottom } : {}),
+      ...(mm.radius !== undefined ? { radius: mm.radius * PX_PER_MM } : {}),
+      ...(mm.wrapSide ? { wrapSide: mm.wrapSide } : {}),
+    });
+  }
+  return results;
+}
+
 interface FlowGlyph { pos: number; width: number; space?: boolean }
 interface FlowWidget { pos: number; kind: "gap" | "break" | "skip" | "space"; size: number; side: number }
 interface FlowPlan {
@@ -180,6 +218,8 @@ interface FlowPlan {
   endY?: number;
   /** `justify` / `justify-all` widen spaces only. Other values keep the packed line. */
   align?: string | null;
+  /** Snap vertical skip height beneath an obstacle to the next leading increment. */
+  skipByLeading?: boolean;
   /** When present, justified segments become fixed boxes and the hole stays put. */
   segments?: Array<{ from: number; to: number; width: number; wordSpacing: number; edge: "left" | "right" }>;
 }
@@ -824,7 +864,21 @@ function runAroundEngineFactory() {
       if (packedFallback) layout = trial;
       if (layout.skip) {
         const bottom = layout.skipBottom ?? y + lineHeight;
-        const height = Math.max(lineHeight, bottom - y);
+        const rawHeight = Math.max(lineHeight, bottom - y);
+        // Skip by Leading: snap the vertical jump beneath an obstacle to an exact
+        // integer multiple of the resolved line pitch so baselines stay on grid.
+        let height = flow?.skipByLeading
+          ? Math.max(lineHeight, Math.ceil((rawHeight - 1e-6) / lineHeight) * lineHeight)
+          : rawHeight;
+        // Clamp a skip spacer that reaches the current page's content bottom so it
+        // finishes the current page cleanly without pushing Page N+1 text downward.
+        if (flow?.pages && flow.pages.stride > 0) {
+          const page = Math.max(0, Math.floor(Math.max(0, y) / flow.pages.stride));
+          const pageBottom = page * flow.pages.stride + flow.pages.contentBottom;
+          if (y < pageBottom - 0.5 && y + height > pageBottom + 0.5) {
+            height = Math.max(lineHeight, pageBottom - y);
+          }
+        }
         widgets.push({ pos: glyphs[index].pos, kind: "skip", size: height, side: -2 });
         if (!(height > 0.5) || !(y + height < lowest - 0.5)) break;
         y += height;
@@ -949,7 +1003,9 @@ function runAroundEngineFactory() {
       widget.kind === "gap" && widget.side === -3 ? "tail" : widget.kind,
     );
     if (widget.kind === "skip") {
-      span.style.cssText = `display:block;clear:both;width:100%;height:${widget.size}px;margin:0;padding:0;border:0;`;
+      // Match RunAroundLayout: avoid `clear: both` so skip spacers never clear
+      // unrelated pagination or image floats.
+      span.style.cssText = `display:block;clear:none;width:100%;height:${widget.size}px;margin:0;padding:0;border:0;`;
       return span;
     }
     if (widget.kind === "space") {
@@ -966,7 +1022,7 @@ function runAroundEngineFactory() {
     root: HTMLElement,
     exclusions: readonly RunAroundRect[],
     direction: "rtl" | "ltr" = "rtl",
-    options?: { contentHeightPx?: number } | null,
+    options?: { contentHeightPx?: number; skipByLeading?: boolean; allowInsideFrame?: boolean } | null,
   ): number {
     root.querySelectorAll("[data-print-run-around]").forEach(node => {
       if (node.getAttribute("data-print-run-around") === "segment") {
@@ -980,6 +1036,8 @@ function runAroundEngineFactory() {
     const contentHeightPx = options && typeof options.contentHeightPx === "number" && options.contentHeightPx > 0
       ? options.contentHeightPx
       : 0;
+    const skipByLeading = options?.skipByLeading === true;
+    const allowInsideFrame = options?.allowInsideFrame === true;
     const rootBox = root.getBoundingClientRect();
     let inserted = 0;
     const breakSelector = '.qalam-page-break, .qalam-section-break-next-page, [data-document-page-break="true"], [data-document-section-break="true"][data-section-break-type="nextPage"]';
@@ -992,7 +1050,7 @@ function runAroundEngineFactory() {
     let forcedPage: number | null = null;
     const imageFloats: Array<{ side: "left" | "right"; left: number; right: number; top: number; bottom: number }> = [];
     for (const el of root.querySelectorAll<HTMLElement>(selector)) {
-      if (el.closest("[data-pdf-frame-source], [data-print-frame], [data-print-object-page]")) continue;
+      if (!allowInsideFrame && el.closest("[data-pdf-frame-source], [data-print-frame], [data-print-object-page]")) continue;
       if (el.closest("table") && el.tagName !== "TABLE") continue;
       if (el.tagName === "LI" && el.querySelector("p, h1, h2, h3, h4")) continue;
       if (contentHeightPx > 0 && el.matches(breakSelector)) {
@@ -1175,6 +1233,7 @@ function runAroundEngineFactory() {
       const flow: FlowPlan = {
         pages: contentHeightPx > 0 ? { stride: contentHeightPx, marginTop: 0, contentBottom: contentHeightPx } : null,
         align: alignName,
+        skipByLeading,
         segments: justifySegments,
       };
       const planned = planRunAroundWidgets(
@@ -1311,7 +1370,7 @@ export const applyStoryRunAround: (
   root: HTMLElement,
   exclusions: readonly RunAroundRect[],
   direction?: "rtl" | "ltr",
-  options?: { contentHeightPx?: number } | null,
+  options?: { contentHeightPx?: number; skipByLeading?: boolean; allowInsideFrame?: boolean } | null,
 ) => number = runAroundEngine.applyStoryRunAround;
 
 /** Script for Puppeteer. The factory source includes placeGlyphs and the planner. */
