@@ -359,6 +359,177 @@ describe("run-around line splitting", () => {
     expect(overflow.pieces[0]).toMatchObject({ from: 0, to: 1 });
   });
 
+  it("preserves all three original QPG Run Around exclusions and their line splits", () => {
+    const sourceBoxes = [
+      box({
+        kind: "picture-round-rect",
+        xMm: 42.86321757618713,
+        yMm: 35.19017245452397,
+        wMm: 64.29482636428065,
+        hMm: 62.44271202456886,
+        runAround: true,
+      }),
+      box({
+        kind: "text",
+        xMm: 137.0564611386723,
+        yMm: 104.51216631230807,
+        wMm: 41.275690999291285,
+        hMm: 47.09662178124262,
+        runAround: true,
+      }),
+      box({
+        kind: "picture-rect",
+        xMm: 28.575478384124672,
+        yMm: 156.37136782423806,
+        wMm: 60.326009922041116,
+        hMm: 51.85920151193007,
+        runAround: true,
+      }),
+    ];
+    const exclusions = sourceBoxes.map(frame => runAroundExclusionPx(frame, 1122));
+    expect(exclusions.every(Boolean)).toBe(true);
+    const active = exclusions.filter((item): item is NonNullable<typeof item> => item !== null);
+    expect(active).toHaveLength(3);
+    expect(active.map(item => item.shape ?? "rect")).toEqual(["round-rect", "rect", "rect"]);
+
+    const mmToPx = 96 / 25.4;
+    const centers = sourceBoxes.map(frame => (frame.yMm + frame.hMm / 2) * mmToPx);
+    for (const center of centers) {
+      const split = splitLineAroundExclusions(
+        { left: 0, right: 210 * mmToPx, top: center - 14, bottom: center + 14 },
+        active,
+        RUN_AROUND_MIN_SEGMENT_PX,
+      );
+      expect(split.skip).toBe(false);
+      expect(split.segments).toHaveLength(2);
+      expect(split.segments[0].right).toBeLessThan(split.segments[1].left);
+    }
+  });
+
+  it("keeps a single word in the 62.2px right sliver beside Object B", () => {
+    const wordWidths = [53.5, 34.9, 24, 28, 31, 26, 34, 29, 25, 31, 27, 30, 25, 28, 32, 26];
+    const glyphs: Array<{ pos: number; width: number; space?: boolean }> = [];
+    wordWidths.forEach((width, index) => {
+      if (index) glyphs.push({ pos: glyphs.length + 1, width: 5, space: true });
+      glyphs.push({ pos: glyphs.length + 1, width });
+    });
+    const flow = { align: "justify" as const, segments: [] as Array<{ from: number; to: number; width: number; wordSpacing: number; edge: "left" | "right" }> };
+    const widgets = planRunAroundWidgets(
+      glyphs,
+      0,
+      12,
+      () => ({ left: 0, right: 697 }),
+      [{ left: 460.6, right: 634.8, top: -2, bottom: 14 }],
+      "rtl",
+      flow,
+    );
+
+    // 53.5px fits the 62.2px right lane; adding the next 34.9px word does not.
+    // The spacer after the first word proves the narrow lane was used, not skipped.
+    expect(widgets.find(widget => widget.kind === "gap" && widget.side === -4)?.pos).toBe(glyphs[2].pos);
+    expect(flow.segments.some(segment => segment.edge === "left" && segment.from >= 2)).toBe(true);
+  });
+
+  it("uses the complete lane's word spacing for a two-word Object B sliver", () => {
+    const wordWidths = [21.2, 10.6, ...Array(16).fill(33.5)];
+    const glyphs: Array<{ pos: number; width: number; space?: boolean }> = [];
+    wordWidths.forEach((width, index) => {
+      if (index) glyphs.push({ pos: glyphs.length + 1, width: 5, space: true });
+      glyphs.push({ pos: glyphs.length + 1, width });
+    });
+    const flow = { align: "justify" as const, segments: [] as Array<{ from: number; to: number; width: number; wordSpacing: number; edge: "left" | "right" }> };
+    planRunAroundWidgets(
+      glyphs,
+      0,
+      12,
+      () => ({ left: 0, right: 697 }),
+      [{ left: 460.6, right: 634.8, top: -2, bottom: 14 }],
+      "rtl",
+      flow,
+    );
+
+    const rightLane = flow.segments.find(segment => segment.edge === "right");
+    const leftLane = flow.segments.find(segment => segment.edge === "left");
+    expect(rightLane).toBeDefined();
+    expect(leftLane).toBeDefined();
+    expect(rightLane!.wordSpacing).toBeCloseTo(leftLane!.wordSpacing, 3);
+    expect(rightLane!.wordSpacing).toBeLessThan(5);
+  });
+
+  it("composes the 2-word / 6-word / 1-word lanes across Objects B and C as one line", () => {
+    const wordWidths = [21.2, 10.6, 25, 20, 20, 20, 20, 20, 45, 30, ...Array(10).fill(30)];
+    const glyphs: Array<{ pos: number; width: number; space?: boolean }> = [];
+    wordWidths.forEach((width, index) => {
+      if (index) glyphs.push({ pos: glyphs.length + 1, width: 5, space: true });
+      glyphs.push({ pos: glyphs.length + 1, width });
+    });
+    const flow = { align: "justify" as const, segments: [] as Array<{ from: number; to: number; width: number; wordSpacing: number; edge: "left" | "right" }> };
+    const widgets = planRunAroundWidgets(
+      glyphs,
+      0,
+      12,
+      () => ({ left: 0, right: 697 }),
+      [
+        { left: 460.6, right: 634.8, top: -2, bottom: 14 },
+        { left: 50.5, right: 296.8, top: -2, bottom: 14 },
+      ],
+      "rtl",
+      flow,
+    );
+
+    // The planner continues through both objects in one paragraph. The first
+    // visual line has a 2-word sliver and a complete middle lane; those two
+    // segments share spacing. Later visual lines are composed independently.
+    expect(flow.segments).toHaveLength(3);
+    expect(flow.segments[0].wordSpacing).toBeCloseTo(flow.segments[1].wordSpacing, 3);
+    expect(flow.segments[0].wordSpacing).toBeLessThan(4);
+    expect(widgets.filter(widget => widget.kind === "gap" && widget.side === -4 && widget.pos < 19)).toHaveLength(2);
+  });
+
+  it("preserves exact leading-gap width when the first word cannot fit Object B's right sliver", () => {
+    const wordWidths = [70, ...Array(16).fill(30)];
+    const glyphs: Array<{ pos: number; width: number; space?: boolean }> = [];
+    wordWidths.forEach((width, index) => {
+      if (index) glyphs.push({ pos: glyphs.length + 1, width: 5, space: true });
+      glyphs.push({ pos: glyphs.length + 1, width });
+    });
+    const widgets = planRunAroundWidgets(
+      glyphs,
+      0,
+      12,
+      () => ({ left: 0, right: 697 }),
+      [{ left: 460.6, right: 634.8, top: -2, bottom: 14 }],
+      "rtl",
+    );
+    expect(widgets.find(widget => widget.kind === "gap" && widget.side === -1.5)).toMatchObject({
+      pos: 1,
+    });
+    expect(widgets.find(widget => widget.kind === "gap" && widget.side === -1.5)!.size).toBeCloseTo(236.4);
+  });
+
+  it("keeps one word in Object C's 50.5px left sliver", () => {
+    const wordWidths = [...Array(11).fill(32), 45, 30, ...Array(12).fill(25)];
+    const glyphs: Array<{ pos: number; width: number; space?: boolean }> = [];
+    wordWidths.forEach((width, index) => {
+      if (index) glyphs.push({ pos: glyphs.length + 1, width: 4, space: true });
+      glyphs.push({ pos: glyphs.length + 1, width });
+    });
+    const widgets = planRunAroundWidgets(
+      glyphs,
+      0,
+      12,
+      () => ({ left: 0, right: 697 }),
+      [{ left: 50.5, right: 296.8, top: -2, bottom: 14 }],
+      "rtl",
+    );
+    // Eleven words occupy the wide right lane; the following 45px word fits
+    // the 50.5px left sliver while the next 30px word cannot join it.
+    // A normal inter-lane gap may use the ink-safe -1px adjustment; the key
+    // is that it separates the single-word left run from the right run.
+    const interLaneGap = widgets.find(widget => widget.kind === "gap" && widget.pos === glyphs[22].pos);
+    expect(interLaneGap).toBeDefined();
+  });
+
   it("keeps wrapping a lower pair of boxes after the first pair", () => {
     const px = (mm: number) => mm * 96 / 25.4;
     const glyphs = Array.from({ length: 400 }, (_, index) => ({ pos: index, width: 13 }));
@@ -399,7 +570,7 @@ describe("run-around line splitting", () => {
     expect(slices("بندگی" + "،")).toEqual(["بندگی،"]);
   });
 
-  it("justifies each wrap segment to its box and keeps the hole at the object", () => {
+  it("keeps short wrap lanes packed and preserves the object hole", () => {
     const glyphs = [
       { pos: 1, width: 20 },
       { pos: 2, width: 10, space: true },
@@ -421,11 +592,9 @@ describe("run-around line splitting", () => {
     );
     expect(widgets.filter(widget => widget.kind === "space")).toEqual([]);
     expect(widgets.find(widget => widget.side === -3)).toBeUndefined();
-    expect(widgets.find(widget => widget.kind === "gap" && widget.side === -4)).toMatchObject({ pos: 4, size: 40 });
-    expect(flow.segments[0]).toMatchObject({ from: 0, to: 3, width: 70, edge: "right" });
-    expect(flow.segments[0].wordSpacing).toBeCloseTo(18);
-    expect(flow.segments[1]).toMatchObject({ from: 3, to: 6, width: 90, edge: "left" });
-    expect(flow.segments[1].wordSpacing).toBeCloseTo(28);
+    expect(widgets.find(widget => widget.kind === "gap" && widget.side === -4)).toMatchObject({ pos: 4, size: 60 });
+    // Two-word slivers are packed naturally rather than stretched independently.
+    expect(flow.segments).toEqual([]);
     const packed = planRunAroundWidgets(
       glyphs,
       0,
@@ -437,7 +606,7 @@ describe("run-around line splitting", () => {
     expect(packed.find(widget => widget.kind === "gap" && widget.side === -1)?.size).toBeGreaterThan(40);
   });
 
-  it("accounts for trailing spaces and capped word spacing when sizing justified Run Around gaps", () => {
+  it("keeps two-word lanes packed and accounts for trailing spaces in Run Around gaps", () => {
     // RTL line [0, 220], exclusion [80, 140] -> right lane [140, 220] (80px), left lane [0, 80] (80px).
     // Right lane has two 25px words separated by a 5px space (used = 55px) plus a 5px trailing space before the gap.
     const trailingGlyphs = [
@@ -461,11 +630,10 @@ describe("run-around line splitting", () => {
       "rtl",
       trailingFlow,
     );
-    // Piece 0 trimmed used = 55, slack = 25, wordSpacing = 23 -> rendered = 55 + 23 + 5 (trailing space) = 83.
-    // Exact gap from (220 - 83 = 137) to b.right (80) = 57, placing Piece 1 cleanly at x = 80.
-    expect(trailingFlow.segments[0]).toMatchObject({ from: 0, to: 3, edge: "right" });
-    expect(trailingFlow.segments[0].wordSpacing).toBeCloseTo(23);
-    expect(trailingWidgets.find(w => w.kind === "gap" && w.side === -4)).toMatchObject({ pos: 5, size: 57 });
+    // Only two words occupy the narrow lane, so they stay packed. The trailing
+    // space is still included when the inter-lane hole is calculated.
+    expect(trailingFlow.segments).toEqual([]);
+    expect(trailingWidgets.find(w => w.kind === "gap" && w.side === -4)).toMatchObject({ pos: 5, size: 80 });
 
     // Capped spacing: right lane [240, 440] (200px) holds 3 words (20+5+20+5+20 = 70px; raw (130-2)/2 = 64px, capped at 40px)
     // because the next word (135px) won't fit alongside them, while left lane [0, 180] holds 2 words (135+5+25 = 165px).
@@ -493,7 +661,8 @@ describe("run-around line splitting", () => {
       cappedFlow,
     );
     expect(cappedFlow.segments[0].wordSpacing).toBe(40);
-    // Piece 0 rendered = 70 + 2*40 + 5 = 155; starts at 440 -> ends at 285 -> exactGap to b.right (180) = 105!
+    // The narrow lane limits the shared line word-space to 13px. The resulting
+    // inter-lane gap keeps the second text run anchored against the object's edge.
     expect(cappedWidgets.find(w => w.kind === "gap" && w.side === -4)?.size).toBeCloseTo(105);
   });
 
@@ -589,17 +758,20 @@ describe("run-around line splitting", () => {
       expect(layout.pieces[1]).toMatchObject({ from: 12, to: 16, left: 587, right: 697 });
     });
 
-    it("justifies both asymmetric lanes in the planner within the spacing cap and keeps every word", () => {
+    it("anchors a one-word lane on a complete visual line and keeps every word", () => {
       const glyphs = asymmetric();
       const flow = { align: "justify" as const, segments: [] as Array<{ from: number; to: number; width: number; wordSpacing: number; edge: "left" | "right" }> };
       const widgets = planRunAroundWidgets(glyphs, 0, 12, () => ({ left: 0, right: 697 }), [{ left: 110, right: 320, top: -2, bottom: 14 }], "rtl", flow);
+      // The wide lane takes the packed run; a single long word remains in the
+      // narrow lane without receiving artificial word spacing.
       expect(flow.segments.map(segment => [segment.edge, segment.from, segment.to, segment.width])).toEqual([
-        ["right", 0, 11, 377],
-        ["left", 12, 15, 110],
+        ["right", 0, 15, 377],
       ]);
       expect(flow.segments.every(segment => segment.wordSpacing > 0 && segment.wordSpacing <= 40)).toBe(true);
-      // The long word starts the next line; nothing is dropped or duplicated.
-      expect(widgets.filter(widget => widget.kind === "break").map(widget => widget.pos)).toEqual([17]);
+      // A real gap widget proves the one-word lane remains anchored beside the object.
+      expect(widgets.some(widget => widget.kind === "gap" && widget.side === -4)).toBe(true);
+      // The next line begins after the one-word lane; nothing is dropped or duplicated.
+      expect(widgets.filter(widget => widget.kind === "break").map(widget => widget.pos)).toEqual([19]);
     });
 
     it("keeps greedy packing when the narrow lane cannot take two words without exceeding the cap", () => {
