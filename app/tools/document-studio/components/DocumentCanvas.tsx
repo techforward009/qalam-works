@@ -119,7 +119,7 @@ export default function DocumentCanvas({
   columnGutterMm?: number;
   minimumPages?: number;
   frames?: StudioFrame[];
-  onFramesChange?: (frames: StudioFrame[], source?: "gesture") => void;
+  onFramesChange?: (frames: StudioFrame[], source?: "gesture" | "sync") => void;
   selectedFrameIds?: string[];
   onSelectedFramesChange?: (ids: string[]) => void;
   onDoubleClickFrame?: (frame: StudioFrame) => void;
