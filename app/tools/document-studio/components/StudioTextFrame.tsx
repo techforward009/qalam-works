@@ -8,6 +8,7 @@ import type { StudioFrame } from "./StudioObjectLayer";
 import { blockLeadingPt } from "../utils/autoLeading";
 import { emptyFrameCaretLeft } from "../utils/frameCaret";
 import { SINGLE_LINE_PADDING_PX, centerSingleLinePadding, normalizeSingleLineText, shouldSyncSingleLineHeightMm, singleLineWrappedOuterHeightMm } from "../utils/singleLineFrame";
+import { MULTI_LINE_OVERSET_COLOR, MULTI_LINE_OVERSET_STRIP_HEIGHT_PX, isMultiLineTextOverset } from "../utils/multiLineFrame";
 import { selectedLineBoxes, lineBoxTop, type TextLineBox } from "../utils/textLineBoxes";
 import { mapLatinText, resolveKey, type KeyboardLayout } from "../utils/inpageKeyboard";
 import { frameParagraphNavigationSelection } from "../utils/frameParagraphNavigation";
@@ -57,6 +58,7 @@ export function StudioTextFrame({ frameId, historyBridge, text, singleLine = fal
   const [padY,setPadY] = useState({ top: 2, bottom: 2 });
   const [fontEpoch,setFontEpoch] = useState(0);
   const [alignLabel,setAlignLabel] = useState(textAlign ?? "");
+  const [isOverset, setIsOverset] = useState(false);
   const padShifts = useRef(0);
   const lastSizerWidthRef = useRef(0);
   const history = useRef(createFrameHistory());
@@ -86,14 +88,14 @@ export function StudioTextFrame({ frameId, historyBridge, text, singleLine = fal
     if (!host || singleLine) return;
     applyStoryRunAround(host, wrapExclusions ?? [], "rtl", { skipByLeading, allowInsideFrame: true });
   }, [text, wrapKey, skipByLeading, singleLine, leading, family, textAlign, paragraphAligns, fontEpoch, paragraphPaint]);
-  const leadingKey = singleLine ? JSON.stringify(typography?.leading ?? null) : "";
+  const leadingKey = JSON.stringify(typography?.leading ?? null);
   useEffect(() => {
     const input = ref.current;
-    if (!singleLine || !input) return;
+    if (!input) return;
     const target = readFormattingTarget(input);
     if (target?.owner !== "frame" || target.input !== input) return;
     input.closest<HTMLElement>("[data-studio-root]")?.dispatchEvent(new Event(FORMATTING_TARGET_CHANGE));
-  }, [singleLine, leadingKey]);
+  }, [leadingKey]);
   const parts = text.split("\n");
   const snapshot = useCallback((): FrameAlignSnapshot => {
     const input = ref.current;
@@ -151,9 +153,11 @@ export function StudioTextFrame({ frameId, historyBridge, text, singleLine = fal
     const focused = document.activeElement === input;
     const ownsSelection = target ? target.owner === "frame" && target.input === input : focused;
     if(!input || !clone || !ownsSelection || !editable || dismissed.current) { setCaret(null);setBoxes(prev=>prev.length?[]:prev);return; }
-    if (singleLine) {
-      if (input.scrollTop !== 0) input.scrollTop = 0;
-      if (input.scrollLeft !== 0) input.scrollLeft = 0;
+    if (input.scrollTop !== 0) input.scrollTop = 0;
+    if (input.scrollLeft !== 0) input.scrollLeft = 0;
+    if (visible.current) {
+      if (visible.current.scrollTop !== 0) visible.current.scrollTop = 0;
+      if (visible.current.scrollLeft !== 0) visible.current.scrollLeft = 0;
     }
     const selectionStart = input.selectionStart ?? 0, selectionEnd = input.selectionEnd ?? selectionStart;
     publishAlign(input, selectionStart, selectionEnd);
@@ -198,7 +202,11 @@ export function StudioTextFrame({ frameId, historyBridge, text, singleLine = fal
         if (!focused) { setCaret(null); return; }
         let rect = range.getBoundingClientRect();
         if (!rect.height && startPoint.offset < startPoint.node.length) { range.setEnd(startPoint.node, startPoint.offset + 1); rect = range.getBoundingClientRect(); }
-        const pitch = leading * 4 / 3, top = Math.max(3, Math.min(input.clientHeight - pitch - 2, (lineBoxTop(rect.top, rect.height, pitch * scale) - origin.top) / scale));
+        const pitch = leading * 4 / 3;
+        const rawTop = (lineBoxTop(rect.top, rect.height, pitch * scale) - origin.top) / scale;
+        const top = singleLine ? Math.max(3, Math.min(input.clientHeight - pitch - 2, rawTop)) : Math.max(3, rawTop);
+        const caretHeight = Math.min(pitch, input.clientHeight - top - 2);
+        if (!singleLine && (rawTop >= input.clientHeight - 2 || caretHeight < 2)) { setCaret(null); return; }
         const computed = getComputedStyle(input);
         const rightInset = parseFloat(computed.borderRightWidth) + parseFloat(computed.paddingRight);
         const emptyRight = input.offsetWidth - rightInset - 2 / scale;
@@ -209,7 +217,7 @@ export function StudioTextFrame({ frameId, historyBridge, text, singleLine = fal
         const alignName = paragraphAlign === "justify-all" ? "justify" : paragraphAlign ?? computed.textAlign;
         const measured = Math.max(3, Math.min(input.clientWidth - 3 - 2 / scale, (rect.left - origin.left) / scale - 3 / scale));
         const emptyLine = emptyFrameCaretLeft(value, selectionStart, alignName, computed.direction === "ltr" ? "ltr" : "rtl", { left: emptyLeft, right: emptyRight, center: emptyCenter });
-        setCaret({ left: emptyLine ?? measured, top, width: 2 / scale, height: Math.min(pitch, input.clientHeight - top - 2) });
+        setCaret({ left: emptyLine ?? measured, top, width: 2 / scale, height: caretHeight });
       } else {
         setCaret(null);
         const next = selectedLineBoxes(clone, range, bounds).map(box => ({ ...box, left: (box.left - origin.left) / scale, top: (box.top - origin.top) / scale, width: box.width / scale, height: box.height / scale }));
@@ -226,7 +234,11 @@ export function StudioTextFrame({ frameId, historyBridge, text, singleLine = fal
       if (!focused) { setCaret(null); return; }
       let rect=range.getBoundingClientRect();
       if(!rect.height){range.setEnd(clone.firstChild!,selectionEnd+1);rect=range.getBoundingClientRect();}
-      const pitch=leading*4/3,top=Math.max(3,Math.min(input.clientHeight-pitch-2,(lineBoxTop(rect.top,rect.height,pitch*scale)-bounds.top)/scale));
+      const pitch=leading*4/3;
+      const rawTop = (lineBoxTop(rect.top, rect.height, pitch * scale) - bounds.top) / scale;
+      const top = singleLine ? Math.max(3, Math.min(input.clientHeight - pitch - 2, rawTop)) : Math.max(3, rawTop);
+      const caretHeight = Math.min(pitch, input.clientHeight - top - 2);
+      if (!singleLine && (rawTop >= input.clientHeight - 2 || caretHeight < 2)) { setCaret(null); return; }
       const computed = getComputedStyle(input);
       const rightInset = parseFloat(computed.borderRightWidth) + parseFloat(computed.paddingRight);
       const emptyRight = input.offsetWidth - rightInset - 2/scale;
@@ -236,7 +248,7 @@ export function StudioTextFrame({ frameId, historyBridge, text, singleLine = fal
       const emptyPosition = textAlign === "left" ? emptyLeft : textAlign === "center" || textAlign === "justify" || textAlign === "justify-all" ? emptyCenter : emptyRight;
       const measured = Math.max(3, Math.min(input.clientWidth - 3 - 2 / scale, (rect.left - bounds.left) / scale - 3 / scale));
       const emptyLine = singleLine ? null : emptyFrameCaretLeft(input.value, selectionStart, computed.textAlign, computed.direction === "ltr" ? "ltr" : "rtl", { left: emptyLeft, right: emptyRight, center: emptyCenter });
-      setCaret({left: emptyLine ?? (input.value.length === 0 ? emptyPosition : measured), top, width: 2 / scale, height: Math.min(pitch, input.clientHeight - top - 2)});
+      setCaret({left: emptyLine ?? (input.value.length === 0 ? emptyPosition : measured), top, width: 2 / scale, height: caretHeight});
     }else{
       setCaret(null);
       const next=selectedLineBoxes(clone,range,bounds).map(box=>({...box,left:(box.left-bounds.left)/scale,top:(box.top-bounds.top)/scale,width:box.width/scale,height:box.height/scale}));
@@ -343,7 +355,6 @@ export function StudioTextFrame({ frameId, historyBridge, text, singleLine = fal
     });
   }, [singleLine, alignKey, padY.top, padY.bottom]);
   useEffect(() => {
-    if (!singleLine) return;
     const fonts = typeof document !== "undefined" ? document.fonts : undefined;
     if (!fonts) return;
     let cancelled = false;
@@ -358,7 +369,41 @@ export function StudioTextFrame({ frameId, historyBridge, text, singleLine = fal
       cancelled = true;
       if (typeof fonts.removeEventListener === "function") fonts.removeEventListener("loadingdone", rerun);
     };
-  }, [singleLine, editorFamily, size, displayText]);
+  }, [editorFamily, size, displayText]);
+  const measureOverset = useCallback(() => {
+    const input = ref.current;
+    if (input) {
+      if (input.scrollTop !== 0) input.scrollTop = 0;
+      if (input.scrollLeft !== 0) input.scrollLeft = 0;
+    }
+    const vis = visible.current;
+    if (vis) {
+      if (vis.scrollTop !== 0) vis.scrollTop = 0;
+      if (vis.scrollLeft !== 0) vis.scrollLeft = 0;
+    }
+    if (singleLine) {
+      setIsOverset(prev => prev ? false : prev);
+      return;
+    }
+    const host = paragraphPaint && vis ? vis : input;
+    if (!host) return;
+    const next = isMultiLineTextOverset({
+      text,
+      scrollHeightPx: host.scrollHeight,
+      clientHeightPx: host.clientHeight,
+    });
+    setIsOverset(prev => prev === next ? prev : next);
+  }, [paragraphPaint, singleLine, text]);
+  useLayoutEffect(() => {
+    measureOverset();
+  }, [measureOverset, leading, family, size, textAlign, paragraphAligns, wrapKey, skipByLeading, frameWidthMm, frameHeightMm, fontEpoch]);
+  useEffect(() => {
+    if (singleLine || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(() => measureOverset());
+    if (ref.current) observer.observe(ref.current);
+    if (paragraphPaint && visible.current) observer.observe(visible.current);
+    return () => observer.disconnect();
+  }, [singleLine, paragraphPaint, measureOverset]);
   useEffect(() => {
     const input = ref.current;
     if (!input) return;
@@ -410,7 +455,7 @@ export function StudioTextFrame({ frameId, historyBridge, text, singleLine = fal
       if (fonts && typeof fonts.removeEventListener === "function") fonts.removeEventListener("loadingdone", update);
     };
   }, [measure]);
-  const style: CSSProperties = { position:"absolute",inset:0,width:"100%",height:"100%",boxSizing:"border-box",border:"1px solid #000",...(singleLine ? { paddingTop: padY.top, paddingRight: 2, paddingBottom: padY.bottom, paddingLeft: 2 } : { padding: 2 }),fontFamily:family,fontSize:`${size}pt`,lineHeight:`${leading}pt`,fontVariantLigatures:"normal",fontFeatureSettings:"normal",direction:"rtl",unicodeBidi:"plaintext",textIndent:0,tabSize:8,fontKerning:"auto",whiteSpace:"pre-wrap",overflowWrap:"break-word",overflow:singleLine?"hidden":undefined,color:textColor ?? "#000",textAlign:textAlign === "justify-all" ? "justify" : textAlign,textAlignLast:textAlign === "justify-all" ? "justify" : undefined };
+  const style: CSSProperties = { position:"absolute",inset:0,width:"100%",height:"100%",boxSizing:"border-box",border:"1px solid #000",...(singleLine ? { paddingTop: padY.top, paddingRight: 2, paddingBottom: padY.bottom, paddingLeft: 2 } : { padding: 2 }),fontFamily:family,fontSize:`${size}pt`,lineHeight:`${leading}pt`,fontVariantLigatures:"normal",fontFeatureSettings:"normal",direction:"rtl",unicodeBidi:"plaintext",textIndent:0,tabSize:8,fontKerning:"auto",whiteSpace:"pre-wrap",overflowWrap:"break-word",overflow:"hidden",color:textColor ?? "#000",textAlign:textAlign === "justify-all" ? "justify" : textAlign,textAlignLast:textAlign === "justify-all" ? "justify" : undefined };
   const handlePaste = (event: ReactClipboardEvent<HTMLInputElement | HTMLTextAreaElement>) => {
     if (!singleLine) return;
     event.preventDefault();
@@ -547,7 +592,19 @@ export function StudioTextFrame({ frameId, historyBridge, text, singleLine = fal
     };
   }, [editable, keyboardLayout, onText, redo, rememberAt, singleLine, undo]);
   const paragraphBlock = () => <div style={{ minHeight: "100%" }}><ParagraphColumn parts={parts} aligns={paragraphAligns} textAlign={textAlign} /></div>;
-  const sharedProps = { ref: (node: HTMLInputElement | HTMLTextAreaElement | null) => { ref.current = node; }, "data-studio-text-frame": true, "data-studio-text-single-line": singleLine || undefined, "data-studio-frame-font-family": editorFamily, "data-studio-frame-font-size-pt": size, "data-studio-frame-text-color": textColor ?? "", "data-studio-frame-text-align": alignLabel, "data-studio-frame-typography": JSON.stringify(typography ?? { ...defaultDocumentSettings().typography, defaultRtlFontId: "jameel-noori-nastaleeq" }), value: displayText, readOnly: !editable, tabIndex: editable?0:-1, dir:"rtl" as const, autoCorrect: keyboardLayout ? "off" : undefined, autoCapitalize: keyboardLayout ? "none" : undefined, spellCheck: keyboardLayout ? false : undefined, "aria-label": singleLine ? "Title text" : "Text box", onPointerDown:(event: ReactPointerEvent<HTMLInputElement | HTMLTextAreaElement>)=>{if(editable){event.stopPropagation();onFocus();}}, onFocus:()=>{dismissed.current=false;onFocus();measure();}, onChange:(event: ReactChangeEvent<HTMLInputElement | HTMLTextAreaElement>)=>{ const edit = pendingEdit.current; pendingEdit.current = null; if (!remembered.current) remember(); remembered.current = false; onText(singleLine?normalizeSingleLineText(event.target.value):event.target.value, edit ?? undefined); }, onSelect:measure, onScroll:()=>{ const input = ref.current; if (singleLine && input) { if (input.scrollTop !== 0) input.scrollTop = 0; if (input.scrollLeft !== 0) input.scrollLeft = 0; } measure(); }, onPaste:handlePaste, onKeyDown:handleKeyDown, onKeyUp:()=>{ historyKey.current = false; }, onBlur:()=>{ remembered.current = false; if (historyBridge && frameId) historyBridge.closeFrameGroup(frameId); else history.current.closeGroup(); setCaret(null);requestAnimationFrame(measure);}, style:{...style,resize:"none" as const,pointerEvents:editable?"auto" as const:"none" as const,cursor:editable?"text":"inherit",background:"transparent",outline:"none",caretColor:"transparent"} };
+  const pinFrameScroll = () => {
+    const input = ref.current;
+    if (input) {
+      if (input.scrollTop !== 0) input.scrollTop = 0;
+      if (input.scrollLeft !== 0) input.scrollLeft = 0;
+    }
+    const vis = visible.current;
+    if (vis) {
+      if (vis.scrollTop !== 0) vis.scrollTop = 0;
+      if (vis.scrollLeft !== 0) vis.scrollLeft = 0;
+    }
+  };
+  const sharedProps = { ref: (node: HTMLInputElement | HTMLTextAreaElement | null) => { ref.current = node; }, "data-studio-text-frame": true, "data-studio-text-single-line": singleLine || undefined, "data-studio-frame-overset": !singleLine && isOverset ? "true" : undefined, "data-studio-frame-font-family": editorFamily, "data-studio-frame-font-size-pt": size, "data-studio-frame-text-color": textColor ?? "", "data-studio-frame-text-align": alignLabel, "data-studio-frame-typography": JSON.stringify(typography ?? { ...defaultDocumentSettings().typography, defaultRtlFontId: "jameel-noori-nastaleeq" }), value: displayText, readOnly: !editable, tabIndex: editable?0:-1, dir:"rtl" as const, autoCorrect: keyboardLayout ? "off" : undefined, autoCapitalize: keyboardLayout ? "none" : undefined, spellCheck: keyboardLayout ? false : undefined, "aria-label": singleLine ? "Title text" : "Text box", onPointerDown:(event: ReactPointerEvent<HTMLInputElement | HTMLTextAreaElement>)=>{if(editable){event.stopPropagation();onFocus();}}, onFocus:()=>{dismissed.current=false;pinFrameScroll();onFocus();measure();}, onChange:(event: ReactChangeEvent<HTMLInputElement | HTMLTextAreaElement>)=>{ pinFrameScroll(); const edit = pendingEdit.current; pendingEdit.current = null; if (!remembered.current) remember(); remembered.current = false; onText(singleLine?normalizeSingleLineText(event.target.value):event.target.value, edit ?? undefined); }, onSelect:()=>{ pinFrameScroll(); measure(); }, onScroll:()=>{ pinFrameScroll(); measure(); }, onPaste:handlePaste, onKeyDown:handleKeyDown, onKeyUp:()=>{ historyKey.current = false; pinFrameScroll(); measure(); }, onBlur:()=>{ remembered.current = false; if (historyBridge && frameId) historyBridge.closeFrameGroup(frameId); else history.current.closeGroup(); setCaret(null);requestAnimationFrame(measure);}, style:{...style,resize:"none" as const,pointerEvents:editable?"auto" as const:"none" as const,cursor:editable?"text":"inherit",background:"transparent",outline:"none",caretColor:"transparent"} };
   const fieldStyle = paragraphPaint || singleLine ? { ...sharedProps.style, color: "transparent", WebkitTextFillColor: "transparent" } : sharedProps.style;
   return <>
     {singleLine ? <div ref={sizerRef} aria-hidden data-studio-single-line-sizer style={{ ...style, inset: undefined, left: 0, top: 0, width: "100%", height: "auto", minHeight: 0, paddingTop: SINGLE_LINE_PADDING_PX, paddingBottom: SINGLE_LINE_PADDING_PX, overflow: "visible", visibility: "hidden", pointerEvents: "none", borderColor: "transparent" }}>{displayText.length > 0 ? displayText : "\u200b"}</div> : null}
@@ -557,5 +614,6 @@ export function StudioTextFrame({ frameId, historyBridge, text, singleLine = fal
     <div ref={mirror} aria-hidden style={{...style,height:"auto",minHeight:"100%",visibility:"hidden",pointerEvents:"none",borderColor:"transparent",transform:`translate(${- (ref.current?.scrollLeft??0)}px,${- (ref.current?.scrollTop??0)}px)`}}>{paragraphPaint ? paragraphBlock() : null}</div>
     {caret?<div key={`${caret.left}:${caret.top}:${caret.height}`} data-studio-frame-caret style={{position:"absolute",...caret,background:"#000",pointerEvents:"none",animation:"qalam-studio-caret-blink 1060ms step-end infinite"}} />:null}
     {boxes.length>0?<div data-studio-text-frame-selection style={{position:"absolute",inset:0,pointerEvents:"none",overflow:"hidden"}}>{boxes.map((box,i)=><div key={i} data-studio-line-selection style={{position:"absolute",...box,background:"#000",overflow:"hidden"}}><div style={{...style,inset:undefined,left:-box.left,top:-box.top,width:ref.current?.offsetWidth,height:"auto",minHeight:"100%",color:"#fff",borderColor:"transparent",background:"transparent",transform:paragraphPaint?`translate(0,${-(ref.current?.scrollTop??0)}px)`:undefined}}>{paragraphPaint ? paragraphBlock() : displayText+"\u200b"}</div></div>)}</div>:null}
+    {!singleLine && isOverset ? <div aria-hidden="true" data-studio-text-overset="true" style={{ position: "absolute", left: 0, right: 0, bottom: 0, height: MULTI_LINE_OVERSET_STRIP_HEIGHT_PX, background: MULTI_LINE_OVERSET_COLOR, pointerEvents: "none" }} /> : null}
   </>;
 }

@@ -1212,7 +1212,7 @@ export default function DocumentToolbar({
   const frameInput = frameTarget?.owner === "frame" ? frameTarget.input : null;
   const frameAlign = frameInput?.dataset.studioFrameTextAlign;
   let frameLineHeightOverride: { lineHeight: number | null; mixedLineHeight: false } | null = null;
-  if (frameInput?.hasAttribute("data-studio-text-single-line")) {
+  if (frameInput) {
     try {
       const parsedTypo = JSON.parse(frameInput.dataset.studioFrameTypography || "null") as { leading?: { mode?: string; value?: number } } | null;
       const pointLeading = parsedTypo?.leading?.mode === "points" && typeof parsedTypo.leading.value === "number" ? parsedTypo.leading.value : null;

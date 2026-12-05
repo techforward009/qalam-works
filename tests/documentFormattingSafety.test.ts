@@ -250,32 +250,35 @@ it('switching documents clears a menu clipboard focus breadcrumb',()=>{
  const {guard,before}=setup();guard.documentChanged();editor.view.dom.focus();const button=document.createElement('button');button.dataset.menuAction='edit.paste';button.setAttribute('role','menuitem');document.querySelector('[data-studio-root]')!.append(button);button.dispatchEvent(new Event('pointerdown',{bubbles:true}));button.focus();guard.documentChanged();button.addEventListener('click',()=>editor.commands.insertContent('stale paste'));button.click();expect(editor.getJSON()).toEqual(before);
 });
 
-it('routes line spacing changes only to single-line frames and keeps multi-line frames and story isolated', async () => {
+it('routes line spacing changes to both multi-line and single-line frames while keeping story isolated', async () => {
  const { applyLineHeight } = await import('../app/tools/document-studio/utils/documentCommands');
  const { claim, box, before, reject } = setup();
  claim();
  box.dataset.studioFrameTypography = JSON.stringify({ bodyFontSizePt: 12, defaultRtlFontId: 'mehr-nastaliq-web', paragraphBeforePt: 0, paragraphAfterPt: 0, firstLineIndentMm: 0 });
- let multiPatch: Record<string, unknown> | null = null;
- const unregMulti = registerFrameStyleUpdater(box, patch => { multiPatch = patch as Record<string, unknown>; });
- applyLineHeight(editor, 28);
- unregMulti();
- expect(multiPatch).toBeNull();
- expect(editor.getJSON()).toEqual(before);
- expect(reject).toHaveBeenCalled();
-
- box.setAttribute('data-studio-text-single-line', 'true');
  const leadingInput = document.createElement('input');
  leadingInput.dataset.studioLeading = 'true';
  document.querySelector('[data-studio-toolbar]')!.append(leadingInput);
  const leadingChange = vi.fn();
  leadingInput.addEventListener('change', leadingChange);
+
+ let multiPatch: Record<string, unknown> = {};
+ const unregMulti = registerFrameStyleUpdater(box, patch => { multiPatch = patch as Record<string, unknown>; });
  leadingInput.dispatchEvent(new Event('change', { bubbles: true }));
  expect(leadingChange).toHaveBeenCalledTimes(1);
+ applyLineHeight(editor, 28);
+ unregMulti();
+ expect(multiPatch).toMatchObject({ typography: { leading: { mode: 'points', value: 28 } } });
+ expect(editor.getJSON()).toEqual(before);
+ expect(reject).not.toHaveBeenCalled();
+
+ box.setAttribute('data-studio-text-single-line', 'true');
+ leadingInput.dispatchEvent(new Event('change', { bubbles: true }));
+ expect(leadingChange).toHaveBeenCalledTimes(2);
 
  let singlePatch: Record<string, unknown> = {};
  const unregSingle = registerFrameStyleUpdater(box, patch => { singlePatch = patch as Record<string, unknown>; });
- applyLineHeight(editor, 28);
+ applyLineHeight(editor, 32);
  unregSingle();
- expect(singlePatch).toMatchObject({ typography: { leading: { mode: 'points', value: 28 } } });
+ expect(singlePatch).toMatchObject({ typography: { leading: { mode: 'points', value: 32 } } });
  expect(editor.getJSON()).toEqual(before);
 });
