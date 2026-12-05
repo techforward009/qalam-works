@@ -190,7 +190,12 @@ export function activeBlockStyleId(editor: Editor): BlockStyleId {
 }
 
 export function applyLineHeight(editor: Editor, value: number | null, focus = true): void {
-  applyParagraphAttrs(editor, { lineHeight: null, leading: value === null ? { mode: "auto" } : { mode: "points", value } }, focus);
+  const leading: Leading = value === null ? { mode: "auto" } : { mode: "points", value };
+  if (focusedTextFrame(editor)?.hasAttribute("data-studio-text-single-line")) {
+    patchFrameTypography(editor, { leading });
+    return;
+  }
+  applyParagraphAttrs(editor, { lineHeight: null, leading }, focus);
 }
 
 export function applyLineGap(editor: Editor, value: number, focus = true): void {

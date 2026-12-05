@@ -2113,8 +2113,8 @@ export default function DocumentStudioEditor({ fillWindow = false }: { fillWindo
     editor.view.dispatch(closeHistory(editor.state.tr));
   };
 
-  const changeFrames = (next: StudioFrame[], source?: "gesture" | "restore", historyOptions?: ObjectHistoryGroupOptions) => {
-    if (source !== "restore" && source !== "gesture") {
+  const changeFrames = (next: StudioFrame[], source?: "gesture" | "restore" | "sync", historyOptions?: ObjectHistoryGroupOptions) => {
+    if (source !== "restore" && source !== "gesture" && source !== "sync") {
       if (historyCoordinatorRef.current.recordObjectChange(framesRef.current, next, closeStoryHistoryGroup, historyOptions)) {
         setObjectHistoryVersion((version) => version + 1);
       }

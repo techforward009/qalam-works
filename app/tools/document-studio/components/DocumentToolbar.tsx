@@ -1209,9 +1209,26 @@ export default function DocumentToolbar({
       current ? resolveActiveToolbarFormatting(current, settings, dir) : null,
   });
   const frameTarget = editor ? readFormattingTarget(editor.view.dom) : undefined;
-  const frameAlign = frameTarget?.owner === "frame" ? frameTarget.input?.dataset.studioFrameTextAlign : undefined;
+  const frameInput = frameTarget?.owner === "frame" ? frameTarget.input : null;
+  const frameAlign = frameInput?.dataset.studioFrameTextAlign;
+  let frameLineHeightOverride: { lineHeight: number | null; mixedLineHeight: false } | null = null;
+  if (frameInput?.hasAttribute("data-studio-text-single-line")) {
+    try {
+      const parsedTypo = JSON.parse(frameInput.dataset.studioFrameTypography || "null") as { leading?: { mode?: string; value?: number } } | null;
+      const pointLeading = parsedTypo?.leading?.mode === "points" && typeof parsedTypo.leading.value === "number" ? parsedTypo.leading.value : null;
+      frameLineHeightOverride = { lineHeight: pointLeading, mixedLineHeight: false };
+    } catch {
+      frameLineHeightOverride = { lineHeight: null, mixedLineHeight: false };
+    }
+  }
   const ui = storedUi && frameTarget?.owner === "frame"
-    ? { ...storedUi, textAlign: frameAlign === "mixed" ? null : frameAlign && isFrameAlign(frameAlign) ? frameAlign : "start" as const }
+    ? {
+        ...storedUi,
+        textAlign: frameAlign === "mixed" ? null : frameAlign && isFrameAlign(frameAlign) ? frameAlign : "start" as const,
+        ...(frameLineHeightOverride
+          ? { lineHeight: frameLineHeightOverride.lineHeight, mixed: { ...storedUi.mixed, lineHeight: false } }
+          : {}),
+      }
     : storedUi;
   if (!editor || !ui) return null;
 
