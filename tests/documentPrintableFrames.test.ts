@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { StudioFrame } from '../app/tools/document-studio/components/StudioObjectLayer';
-import { filterPrintableFrames, validatePrintFrames, renderPrintFrame, framePrintTopMm, printFramePageMarkup } from '../app/tools/document-studio/utils/printableFrames';
+import { filterPrintableFrames, frameTextNode, validatePrintFrames, renderPrintFrame, framePrintTopMm, printFramePageMarkup } from '../app/tools/document-studio/utils/printableFrames';
 import { defaultDocumentSettings } from '../app/tools/document-studio/utils/documentSettings';
 const base = { id: 'frame', page: 2, xMm: 20, yMm: 30, wMm: 40, hMm: 25, flip: false, text: '' };
 describe('validated printable drawing objects', () => {
@@ -120,12 +120,16 @@ it("prints each multiline paragraph with its own alignment and keeps a legacy fr
   expect(() => validatePrintFrames([{ ...frame, paragraphAligns: ["sideways"] }])).toThrow(/paragraph alignment/);
 });
 
-it("persists and prints single-line text without wrapping while retaining unknown-key stripping", () => {
-  const [frame] = validatePrintFrames([{ ...base, kind: "text", singleLine: true, text: "ایک سطر", typo: "discard" }]);
+it("persists and prints single-line text wrapped as one logical paragraph while retaining unknown-key stripping", () => {
+  const [frame] = validatePrintFrames([{ ...base, kind: "text", singleLine: true, text: "ایک\nدوسری سطر", typo: "discard" }]);
   expect(frame).toMatchObject({ singleLine: true });
   expect(frame).not.toHaveProperty("typo");
-  expect(renderPrintFrame(frame)).toContain('data-print-frame-single-line="true"');
-  expect(renderPrintFrame(frame)).toContain("white-space:nowrap;");
+  const html = renderPrintFrame(frame);
+  expect(html).toContain('data-print-frame-single-line="true"');
+  expect(html).toContain("white-space:pre-wrap;");
+  expect(html).toContain("overflow-wrap:break-word;");
+  expect(html).toContain(">ایک دوسری سطر</div>");
+  expect(frameTextNode(frame).content?.[0]).toMatchObject({ text: "ایک دوسری سطر" });
   expect(renderPrintFrame({ ...frame, singleLine: false })).toContain("white-space:pre-wrap;");
 });
 

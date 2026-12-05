@@ -502,7 +502,7 @@ describe("studioHistoryCoordinator", () => {
 
     // Verify single-line title frame participates in Ctrl+Z / Ctrl+Shift+Z through bridge too
     rerender(<FrameHost singleLine />);
-    const titleBox = screen.getByRole("textbox", { name: "Title text" }) as HTMLInputElement;
+    const titleBox = screen.getByRole("textbox", { name: "Title text" }) as HTMLTextAreaElement;
     nowMs += 1000;
     typeChunk(titleBox, "X", "abX", 3);
     expect(titleBox.value).toBe("abX");
@@ -510,6 +510,24 @@ describe("studioHistoryCoordinator", () => {
     expect(titleBox.value).toBe("ab");
     fireEvent.keyDown(titleBox, { key: "Z", ctrlKey: true, shiftKey: true });
     expect(titleBox.value).toBe("abX");
+  });
+
+  it("ignores non-history auto-height sync updates without clearing redo or polluting object history", () => {
+    const h = createHarness("<p>Initial</p>", [
+      { id: "title-1", kind: "text", page: 1, xMm: 20, yMm: 20, wMm: 60, hMm: 8.57, flip: false, text: "ابتدا", singleLine: true },
+    ]);
+    cleanups.push(h.cleanup);
+    // Record user text edit + redo future
+    h.editFrameText("title-1", "ابتدا لمبی سطر");
+    expect(h.undo()).toBe(true);
+    expect(h.getFrames()[0].text).toBe("ابتدا");
+    expect(h.canRedo()).toBe(true);
+
+    // Simulate auto-height sync ("sync" bypasses recordObjectChange, just as changeFrames(..., "sync") does)
+    h.setFrames(h.getFrames().map(f => (f.id === "title-1" ? { ...f, hMm: 15.56 } : f)));
+    expect(h.canRedo()).toBe(true);
+    expect(h.redo()).toBe(true);
+    expect(h.getFrames()[0].text).toBe("ابتدا لمبی سطر");
   });
 
   it("frameHistory directly honors groupWindowMs boundaries", () => {

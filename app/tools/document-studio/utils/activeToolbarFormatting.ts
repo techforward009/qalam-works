@@ -318,6 +318,17 @@ export function resolveActiveToolbarFormatting(
     sizes.clear(); sizes.add(Number.isFinite(frameSize) && frameSize > 0 ? frameSize : settings.typography.bodyFontSizePt);
     colors.clear(); colors.add(frameColor ?? "");
     aligns.clear(); if (frameAlign && frameAlign !== "mixed" && ["left", "center", "right", "justify", "justify-all"].includes(frameAlign)) aligns.add(frameAlign as "left" | "center" | "right" | "justify" | "justify-all");
+    if (frameInput.hasAttribute("data-studio-text-single-line")) {
+      lineHeights.clear();
+      try {
+        const parsedTypo = JSON.parse(frameInput.dataset.studioFrameTypography || "null") as { leading?: { mode?: string; value?: number } } | null;
+        const pointLeading = parsedTypo?.leading?.mode === "points" && typeof parsedTypo.leading.value === "number" ? parsedTypo.leading.value : null;
+        lineHeights.add(pointLeading);
+      } catch {
+        lineHeights.add(null);
+      }
+      mixed.lineHeight = false;
+    }
     mixed.fontFamily = false; mixed.fontSize = false; mixed.color = false;
   }
 
