@@ -161,9 +161,7 @@ export function installFormattingSafety(editor: Editor, reject: () => void, clea
     // Toolbar widgets are formatting controls; language choice is processing
     // configuration, not text formatting. Menus/dialogs have their own checks.
     if (!target.closest('[data-studio-toolbar]') || target.closest('[data-studio-document-language]')) return;
-    const isSingleLineFrame = Boolean(input?.hasAttribute('data-studio-text-single-line'));
-    const supportedFrameControl = target.closest('[data-studio-font-family], [data-studio-font-size], [data-studio-size-list], [data-studio-colour], [data-studio-colour-list], [data-studio-colour-option], [data-studio-color-swatch], [data-studio-text-color], [data-studio-text-color-button], [data-studio-text-color-palette], [data-studio-geom="align-left"], [data-studio-geom="align-right"], [data-studio-geom="align-center"], [data-studio-geom="align-justify"], [data-studio-geom="align-full"]')
-      || (isSingleLineFrame && target.closest('[data-studio-leading], [data-studio-geom="leading"], [data-studio-geom="leading-icon"]'));
+    const supportedFrameControl = target.closest('[data-studio-font-family], [data-studio-font-size], [data-studio-size-list], [data-studio-leading], [data-studio-geom="leading"], [data-studio-geom="leading-icon"], [data-studio-colour], [data-studio-colour-list], [data-studio-colour-option], [data-studio-color-swatch], [data-studio-text-color], [data-studio-text-color-button], [data-studio-text-color-palette], [data-studio-geom="align-left"], [data-studio-geom="align-right"], [data-studio-geom="align-center"], [data-studio-geom="align-justify"], [data-studio-geom="align-full"]');
     if (owner === 'frame' && supportedFrameControl && input?.isConnected && !input.readOnly) return;
     if (event.type === 'click' && !target.closest('button')) return;
     if (!canFormat()) cancel(event);
@@ -178,8 +176,7 @@ export function installFormattingSafety(editor: Editor, reject: () => void, clea
     const shortcut = (event.ctrlKey || event.metaKey) &&
       (['b','i','u','h','g'].includes(event.key.toLowerCase()) || (event.altKey && ['l','r','c','j','f'].includes(event.key.toLowerCase())));
     const frameAlignShortcut = event.altKey && (event.ctrlKey || event.metaKey) && ['l','r','c','j'].includes(event.key.toLowerCase());
-    const supportedCommit = target.closest('[data-studio-font-size]')
-      || (Boolean(input?.hasAttribute('data-studio-text-single-line')) && target.closest('[data-studio-leading]'));
+    const supportedCommit = target.closest('[data-studio-font-size], [data-studio-leading]');
     const fieldCommit = event.key === 'Enter' && target.closest('[data-studio-toolbar]') && !(owner === 'frame' && supportedCommit);
     if ((shortcut && !(owner === 'frame' && frameAlignShortcut)) || fieldCommit) { if (!canFormat()) cancel(event); }
   };

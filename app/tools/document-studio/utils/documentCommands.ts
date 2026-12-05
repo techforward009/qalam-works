@@ -191,7 +191,7 @@ export function activeBlockStyleId(editor: Editor): BlockStyleId {
 
 export function applyLineHeight(editor: Editor, value: number | null, focus = true): void {
   const leading: Leading = value === null ? { mode: "auto" } : { mode: "points", value };
-  if (focusedTextFrame(editor)?.hasAttribute("data-studio-text-single-line")) {
+  if (focusedTextFrame(editor)) {
     patchFrameTypography(editor, { leading });
     return;
   }

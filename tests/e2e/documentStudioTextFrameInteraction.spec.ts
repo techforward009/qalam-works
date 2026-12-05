@@ -163,28 +163,44 @@ async function caretMetrics(input: ReturnType<typeof box>) {
   });
 }
 
-test('a multi-line box hides its scrollbar and still scrolls', async ({ page }) => {
+test('a multi-line box clips overflow without scrolling and shows the overset indicator', async ({ page }) => {
   const before = await snapshot(page);
+  const frame = object(page, 'multi');
   const input = box(page, 'multi');
+  const boxMetrics = () => input.evaluate(el => {
+    const field = el as HTMLTextAreaElement;
+    const style = getComputedStyle(field);
+    return {
+      value: field.value,
+      scrollTop: field.scrollTop,
+      scrollHeight: field.scrollHeight,
+      clientHeight: field.clientHeight,
+      scrollbarWidth: style.scrollbarWidth,
+      overflowY: style.overflowY,
+      borderTop: style.borderTopWidth,
+      offsetHeight: field.offsetHeight,
+    };
+  });
   const heightBefore = await input.evaluate(el => (el as HTMLTextAreaElement).offsetHeight);
   await input.click();
   const lines = Array.from({ length: 14 }, (_, index) => `سطر ${index + 1}`).join('\n');
   await input.fill(lines);
-  await expect.poll(async () => (await caretMetrics(input)).scrollHeight).toBeGreaterThan((await caretMetrics(input)).clientHeight);
-  const fitted = await caretMetrics(input);
+  await expect.poll(async () => (await boxMetrics()).scrollHeight).toBeGreaterThan((await boxMetrics()).clientHeight);
+  const fitted = await boxMetrics();
   expect(fitted.scrollbarWidth).toBe('none');
-  expect(fitted.overflowY).toBe('auto');
+  expect(fitted.overflowY).toBe('hidden');
   expect(fitted.borderTop).toBe('1px');
   expect(fitted.offsetHeight).toBe(heightBefore);
   expect(fitted.value).toBe(lines);
-  await input.evaluate(el => { (el as HTMLTextAreaElement).scrollTop = 36; });
-  await expect.poll(async () => (await caretMetrics(input)).scrollTop).toBeGreaterThan(20);
-  await input.evaluate(el => { (el as HTMLTextAreaElement).scrollTop = 0; });
+  await expect(frame.locator('[data-studio-text-overset="true"]')).toBeVisible();
+  await expect(frame.locator('[data-studio-frame-caret]')).toHaveCount(0);
+  await input.evaluate(el => { (el as HTMLTextAreaElement).scrollTop = 36; el.dispatchEvent(new Event('scroll')); });
+  await expect.poll(async () => (await boxMetrics()).scrollTop).toBe(0);
   await input.hover();
   await page.mouse.wheel(0, 120);
-  await expect.poll(async () => (await caretMetrics(input)).scrollTop).toBeGreaterThan(10);
+  await expect.poll(async () => (await boxMetrics()).scrollTop).toBe(0);
   await input.press('Control+End');
-  await expect.poll(async () => (await caretMetrics(input)).scrollTop).toBeGreaterThan(20);
+  await expect.poll(async () => (await boxMetrics()).scrollTop).toBe(0);
   expect(await input.inputValue()).toBe(lines);
   expect(await snapshot(page)).toEqual(before);
 });
