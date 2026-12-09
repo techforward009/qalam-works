@@ -221,7 +221,15 @@ describe("Quran reader", () => {
 
   test("disables automatic prefetch for Quran search-result links", () => {
     const source = readFileSync("app/quran/QuranReader.tsx", "utf8");
-    expect(source).toMatch(/<Link\\s+href=\{href\([\s\S]*?hit\.ayah,[\s\S]*?\)\}\\s+prefetch=\{false\}/);
+    const linkStart = source.indexOf("<Link");
+    const linkEnd = source.indexOf(">", linkStart);
+    expect(linkStart).toBeGreaterThan(-1);
+    expect(linkEnd).toBeGreaterThan(linkStart);
+    const linkTag = source.slice(linkStart, linkEnd);
+    expect(linkTag).toContain("href={href(");
+    expect(linkTag).toContain("hit.surah");
+    expect(linkTag).toContain("hit.ayah");
+    expect(linkTag).toContain("prefetch={false}");
   });
 
   test("keeps reader navigation on demand without speculative route prefetching", () => {

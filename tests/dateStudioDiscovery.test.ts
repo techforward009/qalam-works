@@ -52,15 +52,22 @@ describe("Date Studio discovery surfaces", () => {
   });
 
   it("disables automatic prefetch for dynamic calendar links during the temporary ISR pause", () => {
-    const hijriYear = read("app/components/date-studio/HijriYearDashboard.tsx");
-    expect(hijriYear).toContain('href={`/hijri/${year}/${month.month}`}');
-    expect(hijriYear).toContain("prefetch={false}");
+    const readLinkTag = (path: string) => {
+      const source = read(path);
+      const start = source.indexOf("<Link");
+      const end = source.indexOf(">", start);
+      expect(start, path).toBeGreaterThan(-1);
+      expect(end, path).toBeGreaterThan(start);
+      return source.slice(start, end);
+    };
 
-    const calendarLinks = read("app/components/date-studio/CalendarLinksCard.tsx");
-    const linkStart = calendarLinks.indexOf("<Link");
-    const classNameStart = calendarLinks.indexOf("className=", linkStart);
-    expect(linkStart).toBeGreaterThan(-1);
-    expect(calendarLinks.slice(linkStart, classNameStart)).toContain("prefetch={false}");
+    const hijriLink = readLinkTag("app/components/date-studio/HijriYearDashboard.tsx");
+    expect(hijriLink).toContain('href={`/hijri/${year}/${month.month}`}');
+    expect(hijriLink).toContain("prefetch={false}");
+
+    const calendarLink = readLinkTag("app/components/date-studio/CalendarLinksCard.tsx");
+    expect(calendarLink).toContain("href={link.href}");
+    expect(calendarLink).toContain("prefetch={false}");
   });
 
   it("makes Date Profile four related calendar routes explicit", () => {
