@@ -62,6 +62,7 @@ export function HijriYearDashboard({
             </div>
             <Link
               href={`/hijri/${year}/${month.month}`}
+              prefetch={false}
               className="flex items-center justify-between rounded-xl border border-[#1A3A2A]/12 px-4 py-3 text-sm font-bold text-[#1A3A2A] transition-colors hover:border-[#B8935A]/60 dark:border-[#35513d] dark:text-[#e8ede9]"
             >
               <span>{t.explore}</span>
