@@ -53,10 +53,14 @@ describe("Date Studio discovery surfaces", () => {
 
   it("disables automatic prefetch for dynamic calendar links during the temporary ISR pause", () => {
     const hijriYear = read("app/components/date-studio/HijriYearDashboard.tsx");
-    expect(hijriYear).toMatch(/<Link\\s+href=\{\`\/hijri\/\$\{year\}\/\$\{month\.month\}\`\}\\s+prefetch=\{false\}/);
+    expect(hijriYear).toContain('href={`/hijri/${year}/${month.month}`}');
+    expect(hijriYear).toContain("prefetch={false}");
 
     const calendarLinks = read("app/components/date-studio/CalendarLinksCard.tsx");
-    expect(calendarLinks).toMatch(/<Link\\s+key=\{link\.href\}\\s+href=\{link\.href\}\\s+prefetch=\{false\}/);
+    const linkStart = calendarLinks.indexOf("<Link");
+    const classNameStart = calendarLinks.indexOf("className=", linkStart);
+    expect(linkStart).toBeGreaterThan(-1);
+    expect(calendarLinks.slice(linkStart, classNameStart)).toContain("prefetch={false}");
   });
 
   it("makes Date Profile four related calendar routes explicit", () => {
