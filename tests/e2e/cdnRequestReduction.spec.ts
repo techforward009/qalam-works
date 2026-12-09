@@ -1,21 +1,23 @@
 import { expect, test } from "@playwright/test";
 import sharp from "sharp";
 
-test("date bounds and shared caching in a production build", async ({request,page}) => {
+test("date bounds, temporary dynamic no-store rendering, and static asset caching in a production build", async ({request,page}) => {
   // HTTP status and metadata assertions model a non-streaming crawler explicitly.
   // Ordinary browsers can receive streamed metadata after response headers; do
-  // not make a cold ISR test depend on that timing or exact HTML serialization.
+  // not make a cold route test depend on that timing or exact HTML serialization.
   const get=(path:string,maxRedirects?:number)=>request.get(path,{
     headers:{"User-Agent":"Twitterbot/1.0"},maxRedirects,timeout:60000,
   });
   for (const date of ["0001-01-01","9999-12-31","1899-12-31","2101-01-01","2026-02-30",
     "2026-10-23.5","02026-10-23","0002026-10-23","2026-0x0A-23","2026-1e1-23","1900-1-1"]) expect((await get(`/date/${date}`)).status()).toBe(404);
   for (const date of ["1900-01-01","2100-12-31"]) expect((await get(`/date/${date}`)).status()).toBe(200);
-  for (const phase of ["initial", "cached"]) {
+  // Temporary ISR pause through 2026-12-29: /date/[date] renders dynamically without shared caching.
+  for (const phase of ["initial", "repeat"]) {
     const response=await get("/date/2026-10-23");
     expect(response.status(),phase).toBe(200);
-    expect(response.headers()["cache-control"],phase).toContain("s-maxage=86400");
-    expect(response.headers()["cache-control"],phase).not.toMatch(/private|no-store/);
+    const cacheControl=response.headers()["cache-control"] ?? "";
+    expect(cacheControl,phase).toContain("no-store");
+    expect(cacheControl,phase).not.toMatch(/public|s-maxage=/);
     const robots=await page.evaluate(html=>new DOMParser().parseFromString(html,"text/html").querySelector('meta[name="robots"]')?.getAttribute("content"),await response.text());
     expect(robots?.split(/,\s*/).sort(),phase).toEqual(["follow","noindex"]);
   }
