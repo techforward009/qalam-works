@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import nextConfig from "../next.config";
 import robots from "../app/robots";
 import sitemap from "../app/sitemap";
-import DatePage, { generateMetadata, generateStaticParams, revalidate } from "../app/date/[date]/page";
+import DatePage, { generateMetadata, generateStaticParams, dynamic } from "../app/date/[date]/page";
 
 vi.mock("next/navigation", () => ({ notFound: () => { throw new Error("NEXT_NOT_FOUND"); } }));
 vi.mock("@/app/components/date-studio/DateProfileClient", () => ({ DateProfileClient: () => null }));
@@ -20,8 +20,8 @@ describe("bounded and shared-cacheable date pages", () => {
   it.each(["1900-01-01", "2026-10-23", "2100-12-31"])("renders %s", async date => {
     expect(await DatePage({params:Promise.resolve({date})})).toBeTruthy();
   });
-  it("uses daily on-demand ISR and noindex, follow metadata", async () => {
-    expect(revalidate).toBe(86400);
+  it("temporarily disables ISR for date pages and keeps noindex, follow metadata", async () => {
+    expect(dynamic).toBe("force-dynamic");
     expect(await generateStaticParams()).toEqual([]);
     expect(await generateMetadata({params:Promise.resolve({date:"2026-10-23"})})).toMatchObject({robots:{index:false,follow:true}});
     expect(await generateMetadata({params:Promise.resolve({date:"2026-02-30"})})).toMatchObject({robots:{index:false,follow:true}});
