@@ -621,6 +621,7 @@ export default function QuranReader({
                                   hit.surah,
                                   hit.ayah,
                                 )}
+                                prefetch={false}
                                 className="block px-1 py-1 font-naskh text-[11px] text-[#465046] hover:bg-[#f1f4ee]"
                                 dir="rtl"
                                 lang="ar"
