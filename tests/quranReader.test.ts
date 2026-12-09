@@ -208,7 +208,7 @@ describe("Quran reader", () => {
     expect(source).toContain("DIGITAL_KHATT_CORPUS_CACHE");
     expect(source).toContain("DIGITAL_KHATT_CORPUS_PROMISE");
     expect(source).toContain("loadDigitalKhattCorpus");
-    expect(source).toContain("router.prefetch");
+    expect(source).not.toContain("router.prefetch");
   });
 
   test("justifies Digital Khatt Quran lines on mobile instead of right-aligning them", () => {
@@ -219,23 +219,19 @@ describe("Quran reader", () => {
     expect(mobile).not.toMatch(/\.quran\s*\{[^}]*text-align:\s*right;/);
   });
 
-  test("prefetches only the next reader page after idle navigation, retaining Madinah caches", () => {
+  test("keeps reader navigation on demand without speculative route prefetching", () => {
     const source = readFileSync("app/quran/madinah/MadinahReader.tsx", "utf8");
     expect(source).toContain("PAGE_CACHE");
     expect(source).toContain("PAGE_PROMISES");
     expect(source).toContain("FONT_PROMISES");
     expect(source).toContain("prepareMadinahPage");
-    expect(source).not.toContain("[page.page - 1, page.page + 1]");
-    expect(source).toContain("const candidate = page.page + 1");
+    expect(source).toContain("router.push");
+    expect(source).not.toContain("router.prefetch");
+
     const digital = readFileSync("app/quran/indopak-digital-khatt/DigitalKhattReader.tsx", "utf8");
-    expect(digital).not.toContain("[currentPage.page - 1, currentPage.page + 1]");
-    expect(digital).toContain("const candidate = currentPage.page + 1");
-    for (const reader of [source, digital]) {
-      expect(reader).toContain("router.prefetch");
-      expect(reader).toContain("}, 1000)");
-      expect(reader).toContain("window.clearTimeout(timer)");
-      expect(reader).toContain("prefetchedPages.current.has(candidate)");
-    }
+    expect(digital).toContain("loadDigitalKhattCorpus");
+    expect(digital).toContain("router.push");
+    expect(digital).not.toContain("router.prefetch");
   });
 
   test("keeps the Taj-style running heads and the display scale", () => {
