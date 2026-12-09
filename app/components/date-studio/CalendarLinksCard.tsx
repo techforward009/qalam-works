@@ -43,6 +43,7 @@ export function CalendarLinksCard({ profile }: { profile: DateProfile }) {
           <Link
             key={link.href}
             href={link.href}
+            prefetch={false}
             className={`flex items-center justify-between rounded-xl border border-[#1A3A2A]/12 bg-[#F7F5EF] px-4 py-3.5 text-sm font-bold text-[#1A3A2A] transition-colors hover:border-[#B8935A]/60 dark:border-[#35513d] dark:bg-[#0e1c15] dark:text-[#e8ede9] ${naskh}`}
           >
             <span>{link.label}</span>

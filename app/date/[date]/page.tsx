@@ -7,7 +7,8 @@ import { getDateEvents } from "@/app/tools/date-converter/utils/dateEvents";
 import { buildDateProfile, formatGregorianDate, formatHijriDate } from "@/app/tools/date-converter/utils/dateProfile";
 import { gregorianMonthLength } from "@/app/tools/date-converter/utils/dateEngine";
 
-export const revalidate = 86400;
+// Temporary ISR pause through 2026-12-29; review and restore normal caching after the 30-day spike rolls out.
+export const dynamic = "force-dynamic";
 export async function generateStaticParams() { return []; }
 
 function parseValidDate(value: string) {

@@ -51,6 +51,25 @@ describe("Date Studio discovery surfaces", () => {
     expect(tools.some(tool => tool.route === "/tools/date-converter?mode=find#date-studio")).toBe(true);
   });
 
+  it("disables automatic prefetch for dynamic calendar links during the temporary ISR pause", () => {
+    const readLinkTag = (path: string) => {
+      const source = read(path);
+      const start = source.indexOf("<Link");
+      const end = source.indexOf(">", start);
+      expect(start, path).toBeGreaterThan(-1);
+      expect(end, path).toBeGreaterThan(start);
+      return source.slice(start, end);
+    };
+
+    const hijriLink = readLinkTag("app/components/date-studio/HijriYearDashboard.tsx");
+    expect(hijriLink).toContain('href={`/hijri/${year}/${month.month}`}');
+    expect(hijriLink).toContain("prefetch={false}");
+
+    const calendarLink = readLinkTag("app/components/date-studio/CalendarLinksCard.tsx");
+    expect(calendarLink).toContain("href={link.href}");
+    expect(calendarLink).toContain("prefetch={false}");
+  });
+
   it("makes Date Profile four related calendar routes explicit", () => {
     const source = read("app/components/date-studio/CalendarLinksCard.tsx");
     expect(source).toMatch(/profile\.gregorian\.year/);

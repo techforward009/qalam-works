@@ -17,4 +17,5 @@ export default async function MadinahAyahPage({ params }: { params: Promise<{ su
 }
 
 export async function generateStaticParams() { return []; }
-export const revalidate = 86400;
+// Temporary ISR pause through 2026-12-29; review and restore normal caching after the 30-day spike rolls out.
+export const dynamic = "force-dynamic";
