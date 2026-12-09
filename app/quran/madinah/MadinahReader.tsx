@@ -235,23 +235,7 @@ export default function MadinahReader({
     window.sessionStorage.setItem("qalam-madinah-last-page", String(page.page));
   }, [page, surah, ayah]);
 
-  const prefetchedPages = useRef(new Set<number>());
   const linesRef = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    if (!page) return;
-    const candidate = page.page + 1;
-    if (candidate > MADINAH_V2_EDITION.pageCount || prefetchedPages.current.has(candidate)) return;
-    let cancelled = false;
-    // Debounce navigation: rapid page changes must not fan out speculative requests.
-    const timer = window.setTimeout(() => {
-      prefetchedPages.current.add(candidate);
-      prepareMadinahPage(candidate).then(({ page: adjacent }) => {
-        const start = firstAyah(adjacent);
-        if (!cancelled && start) router.prefetch(`/quran/madinah/${start.surah}/${start.ayah}`);
-      }).catch(() => { prefetchedPages.current.delete(candidate); });
-    }, 1000);
-    return () => { cancelled = true; window.clearTimeout(timer); };
-  }, [page, router]);
 
   const runSearch = () => {
     const needles = query.split(/\s+/).map(quranMatchKey).filter(Boolean);
