@@ -522,6 +522,7 @@ function runAroundEngineFactory() {
         usedWidth: number[];
         rawSpacing: number[];
         overflow: number;
+        singleWordLanes: number;
         leadingSpaces: number;
       };
       const maxOf = (values: readonly number[]) => values.length ? Math.max(...values) : 0;
@@ -535,6 +536,7 @@ function runAroundEngineFactory() {
         if (a.words !== b.words) return a.words > b.words;
         if (Math.abs(a.overflow - b.overflow) > 1e-6) return a.overflow < b.overflow;
         if (a.pieces.length !== b.pieces.length) return a.pieces.length > b.pieces.length;
+        if (a.singleWordLanes !== b.singleWordLanes) return a.singleWordLanes < b.singleWordLanes;
         if (a.leadingSpaces !== b.leadingSpaces) return a.leadingSpaces < b.leadingSpaces;
         const maxA = maxOf(a.rawSpacing);
         const maxB = maxOf(b.rawSpacing);
@@ -555,6 +557,7 @@ function runAroundEngineFactory() {
         usedWidth: [],
         rawSpacing: [],
         overflow: 0,
+        singleWordLanes: 0,
         leadingSpaces: 0,
       }];
 
@@ -620,10 +623,10 @@ function runAroundEngineFactory() {
             }
 
             const trimmedSlack = Math.max(0, capacity - trimmedUsed);
-            const raw = fit.allowShortSegments && segWords <= 2
-              ? 0
-              : spaces > 0
-                ? Math.max(0, trimmedSlack - RUN_AROUND_JUSTIFY_SAFETY_PX) / spaces
+            const raw = spaces > 0
+              ? Math.max(0, trimmedSlack - RUN_AROUND_JUSTIFY_SAFETY_PX) / spaces
+              : fit.allowShortSegments && segWords === 1
+                ? 0
                 : trimmedSlack;
             if (segWords < safeMaxWords && raw > fit.maxExtraPerSpace + 1e-6) break;
 
@@ -642,6 +645,7 @@ function runAroundEngineFactory() {
               usedWidth: [...state.usedWidth, used],
               rawSpacing: [...state.rawSpacing, raw],
               overflow: state.overflow + Math.max(0, raw - fit.maxExtraPerSpace),
+              singleWordLanes: state.singleWordLanes + (segWords === 1 && trimmedSlack > RUN_AROUND_JUSTIFY_SAFETY_PX ? 1 : 0),
               leadingSpaces: state.leadingSpaces + (fit.spaceAt[state.next] ? 1 : 0),
             });
             tried += 1;
@@ -828,6 +832,11 @@ function runAroundEngineFactory() {
     let y = overlapTop;
     let first = true;
     const widths = glyphs.map(glyph => glyph.width);
+    const spaceAt = glyphs.map(glyph => !!glyph.space);
+    const align = flow?.align || "";
+    const justifyAll = align === "justify-all";
+    const justify = justifyAll || align === "justify";
+    const pendingClearWidgets: FlowWidget[] = [];
     for (let guard = 0; index < glyphs.length && guard < 400; guard += 1) {
       const snapped = snapFlowTop(y, lineHeight, flow?.pages);
       if (snapped > y + 0.5) y = snapped;
@@ -843,13 +852,17 @@ function runAroundEngineFactory() {
         index = plain.next;
         y += lineHeight;
         if (index >= glyphs.length) break;
-        widgets.push({ pos: glyphs[index].pos, kind: "break", size: 0, side: -2 });
+        // Buffer clear-line breaks until a later line in this paragraph actually
+        // intersects a lower exclusion. If the paragraph ends before reaching a
+        // lower object (e.g. a Single-Line Text Box drawn below the story),
+        // discard them so the tail wraps and justifies natively without <br>.
+        pendingClearWidgets.push({ pos: glyphs[index].pos, kind: "break", size: 0, side: -2 });
         continue;
       }
-      const align = flow?.align || "";
-      const justifyAll = align === "justify-all";
-      const justify = justifyAll || align === "justify";
-      const spaceAt = glyphs.map(glyph => !!glyph.space);
+      if (pendingClearWidgets.length) {
+        widgets.push(...pendingClearWidgets);
+        pendingClearWidgets.length = 0;
+      }
       const trial = layoutLineAroundExclusions(line, widths, exclusions, RUN_AROUND_MIN_SEGMENT_PX, index, direction);
       const lastLine = trial.next >= glyphs.length;
       const fit = justify && !lastLine
@@ -901,29 +914,11 @@ function runAroundEngineFactory() {
       const lock = justifyAll || (align === "justify" && layout.next < glyphs.length);
       const fill = lock && !packedFallback;
       if (fill) {
-        const measuredSpacings = layout.pieces.map(piece => segmentJustify(widths, spaceAt, piece));
-        // Complete lanes (3+ words) are independent physical areas. Sharing
-        // the tightest complete lane's spacing across them leaves a wider lane
-        // short of its inner edge after the object moves. Keep full lanes at
-        // their own measured spacing, while short one/two-word slivers continue
-        // to share the complete-lane spacing so they do not expand unnaturally.
-        const completeLaneSpacings = measuredSpacings.filter((spacing, index) =>
-          spacing.spaces > 0 && wordCount(spaceAt, layout.pieces[index].from, layout.pieces[index].to) > 2,
-        );
-        const commonWordSpacing = completeLaneSpacings.length
-          ? Math.min(...completeLaneSpacings.map(spacing => spacing.wordSpacing))
-          : 0;
-        const pieceSpacings = measuredSpacings.map((spacing, index) => {
-          const completeLane = wordCount(spaceAt, layout.pieces[index].from, layout.pieces[index].to) > 2;
-          return {
-            ...spacing,
-            wordSpacing: completeLane
-              ? spacing.wordSpacing
-              : spacing.spaces > 0 && completeLaneSpacings.length
-                ? Math.min(spacing.wordSpacing, commonWordSpacing)
-                : 0,
-          };
-        });
+        // Every lane with at least one interior space (2+ words) is an independent
+        // physical column and justifies across its own available width (capped at
+        // RUN_AROUND_MAX_JUSTIFY_EXTRA_PX inside segmentJustify), matching InPage.
+        // Single-word lanes have zero interior spaces (wordSpacing = 0) and stay packed.
+        const pieceSpacings = layout.pieces.map(piece => segmentJustify(widths, spaceAt, piece));
         for (let i = 0; i < layout.pieces.length - 1; i++) {
           const a = layout.pieces[i];
           const b = layout.pieces[i + 1];
@@ -938,22 +933,13 @@ function runAroundEngineFactory() {
           for (let cursor = a.to - 1; cursor >= firstNonSpace && spaceAt[cursor]; cursor -= 1) {
             edgeSpaces += widths[cursor];
           }
-          const capacity = a.right - a.left;
           const rendered = spacing.used + appliedExtra + edgeSpaces;
-          // Keep the 2px Nastaliq safety allowance absorbed when justified, while
-          // still absorbing any unspent slack (e.g. single-word or capped lanes)
-          // and subtracting edge spaces that already render before the gap widget.
-          const unspent = spacing.wordSpacing > 0.05
-            ? Math.max(0, capacity - (spacing.used + appliedExtra) - 2)
-            : Math.max(0, capacity - spacing.used);
-          const boxGap = direction === "ltr"
-            ? Math.max(0, b.left - a.right)
-            : Math.max(0, a.left - b.right);
-          const renderedAdjustment = unspent - edgeSpaces;
-          const exactGap = direction === "ltr"
+          // Anchor the next lane at its exact start coordinate `b.right` (RTL) or
+          // `b.left` (LTR), accounting for the rendered ink width, applied word
+          // spacing, any safety margin left inside lane `a`, and edge spaces.
+          a.gapAfter = direction === "ltr"
             ? Math.max(0, b.left - (a.left + rendered))
             : Math.max(0, (a.right - rendered) - b.right);
-          a.gapAfter = edgeSpaces > 0 || unspent > 0.01 ? exactGap : Math.max(0, boxGap + renderedAdjustment);
         }
         if (flow && flow.segments) {
           for (let i = 0; i < layout.pieces.length; i++) {

@@ -483,3 +483,134 @@ test("matches Editor, Browser Print, and Save as PDF line distribution around an
   expect(pdfHeaders["x-pdf-embedded-fonts"]).toContain("MehrNastaliqWeb");
   expect(pdfHeaders["x-pdf-font-fallbacks"]).toBe("[]");
 });
+
+test("justifies narrow two-word left lanes flush, recovers full width below, and stays invariant when a Single-Line Text Box is drawn below", async ({ page }) => {
+  test.setTimeout(120000);
+  await open(page);
+  const narrowLeftPic = {
+    ...frames[0],
+    id: "pic-narrow-left",
+    // Default studio margins are 25.4mm (1 in), so xMm=41.8 with 2.5mm left
+    // clearance leaves a 13.9mm (~52.5px) narrow left lane matching the fixture.
+    xMm: 41.8,
+    yMm: 28.0,
+    wMm: 34.93,
+    hMm: 79.38,
+    runAroundLeftMm: 2.5,
+    runAroundRightMm: 2.5,
+    runAroundTopMm: 1.5,
+    runAroundBottomMm: 1.5,
+  };
+  const syntheticSentence = "خداوند قدوس کی نعمتیں اور رحمتیں تمام انسانوں کے لیے روشن اور واضح ہیں۔ ";
+  await seed(page, "justify", [narrowLeftPic], syntheticSentence, 34);
+  await expect(page.locator('[data-run-around-justify="true"]')).toHaveCount(1);
+  await page.waitForTimeout(400);
+
+  const inspectLines = async () => page.evaluate(() => {
+    const frame = document.querySelector('[data-studio-frame-id="pic-narrow-left"]')?.getBoundingClientRect();
+    const paragraph = document.querySelector(".ProseMirror p");
+    if (!frame || !paragraph) return null;
+    const col = paragraph.getBoundingClientRect();
+    const style = getComputedStyle(paragraph);
+    const contentLeft = col.left + (parseFloat(style.paddingLeft) || 0);
+    const contentRight = col.right - (parseFloat(style.paddingRight) || 0);
+    const colWidth = contentRight - contentLeft;
+    const bands: Array<{ top: number; bottom: number; items: Array<{ left: number; right: number }> }> = [];
+    const walker = document.createTreeWalker(paragraph, NodeFilter.SHOW_TEXT);
+    for (let node = walker.nextNode() as Text | null; node; node = walker.nextNode() as Text | null) {
+      if (node.parentElement?.closest("[data-studio-frame-id], [data-run-around-gap], [data-run-around-space]")) continue;
+      const re = /\S+/g;
+      let m: RegExpExecArray | null;
+      while ((m = re.exec(node.data))) {
+        const range = document.createRange();
+        range.setStart(node, m.index);
+        range.setEnd(node, m.index + m[0].length);
+        for (const r of range.getClientRects()) {
+          if (r.width < 1 || r.height < 1) continue;
+          const band = bands.find(b => Math.min(b.bottom, r.bottom) - Math.max(b.top, r.top) > Math.min(b.bottom - b.top, r.bottom - r.top) * 0.4);
+          if (band) {
+            band.items.push({ left: r.left, right: r.right });
+            band.top = Math.min(band.top, r.top);
+            band.bottom = Math.max(band.bottom, r.bottom);
+          } else {
+            bands.push({ top: r.top, bottom: r.bottom, items: [{ left: r.left, right: r.right }] });
+          }
+        }
+      }
+    }
+    bands.sort((a, b) => a.top - b.top);
+    const lines = bands.map(b => {
+      const beside = b.bottom > frame.top + 2 && b.top < frame.bottom - 2;
+      const rightItems = b.items.filter(it => (it.left + it.right) / 2 >= frame.right - 2);
+      const leftItems = b.items.filter(it => (it.left + it.right) / 2 <= frame.left + 2);
+      const overlaps = beside ? b.items.filter(it => it.right > frame.left + 1 && it.left < frame.right - 1).length : 0;
+      const minLeft = Math.min(...b.items.map(it => it.left));
+      const maxRight = Math.max(...b.items.map(it => it.right));
+      return {
+        top: Math.round((b.top - col.top) * 10) / 10,
+        beside,
+        overlaps,
+        rightWords: rightItems.length,
+        leftWords: leftItems.length,
+        leftOuterGap: leftItems.length ? Math.round((Math.min(...leftItems.map(it => it.left)) - contentLeft) * 10) / 10 : null,
+        leftInnerGap: leftItems.length ? Math.round((frame.left - Math.max(...leftItems.map(it => it.right))) * 10) / 10 : null,
+        fullSpanRatio: (maxRight - minLeft) / colWidth,
+        fullLeftGap: Math.round((minLeft - contentLeft) * 10) / 10,
+      };
+    });
+    return {
+      lines,
+      breaks: paragraph.querySelectorAll("[data-run-around-break]").length,
+      gaps: paragraph.querySelectorAll("[data-run-around-gap]").length,
+      paragraphBottom: col.bottom,
+      paragraphLeft: col.left,
+    };
+  });
+
+  const before = await inspectLines();
+  expect(before).toBeTruthy();
+  const besideLines = before!.lines.filter(l => l.beside);
+  expect(besideLines.length).toBeGreaterThanOrEqual(8);
+  expect(besideLines.every(l => l.overlaps === 0)).toBe(true);
+  expect(besideLines.every(l => l.rightWords > 0 && l.leftWords > 0)).toBe(true);
+
+  // Requirement 1: Narrow left-lane 2-word lines justify flush to the left edge.
+  const twoWordLeftLines = besideLines.filter(l => l.leftWords >= 2);
+  expect(twoWordLeftLines.length).toBeGreaterThanOrEqual(4);
+  for (const line of twoWordLeftLines) {
+    expect(line.leftOuterGap ?? 99, JSON.stringify(line)).toBeLessThanOrEqual(5);
+    expect(line.leftInnerGap ?? 0, JSON.stringify(line)).toBeGreaterThanOrEqual(6);
+  }
+
+  // Requirement 2: First line immediately below the object recovers full width without extra vertical gap.
+  const lastBesideIdx = before!.lines.map(l => l.beside).lastIndexOf(true);
+  const recoveryLine = before!.lines[lastBesideIdx + 1];
+  expect(recoveryLine, JSON.stringify(before!.lines)).toBeTruthy();
+  expect(recoveryLine.fullSpanRatio).toBeGreaterThan(0.95);
+  expect(recoveryLine.fullLeftGap).toBeLessThanOrEqual(4);
+  if (lastBesideIdx >= 1) {
+    const pitch = before!.lines[lastBesideIdx].top - before!.lines[lastBesideIdx - 1].top;
+    const recoveryPitch = recoveryLine.top - before!.lines[lastBesideIdx].top;
+    expect(Math.abs(recoveryPitch - pitch)).toBeLessThanOrEqual(3);
+  }
+
+  // Requirement 3: Drawing a new Single-Line Text Box below the story must not disturb the story above.
+  const beforeStorySig = await storyInkSignature(page);
+  const beforeWrapSig = await wrapDecorationSignature(page);
+  await page.locator('[data-studio-tool-button="title-text"], button[title="Title Text Box"]').first().click();
+  const drawY = before!.paragraphBottom + 28;
+  await page.mouse.move(before!.paragraphLeft + 120, drawY);
+  await page.mouse.down();
+  await page.mouse.move(before!.paragraphLeft + 360, drawY + 8, { steps: 6 });
+  await page.mouse.up();
+  await expect(page.locator("[data-studio-frame-id]")).toHaveCount(2, { timeout: 10000 });
+  await page.waitForTimeout(800);
+
+  const after = await inspectLines();
+  expect(after).toBeTruthy();
+  expect(after!.breaks).toBe(before!.breaks);
+  expect(after!.gaps).toBe(before!.gaps);
+  expect(after!.lines).toEqual(before!.lines);
+  expect(await wrapDecorationSignature(page)).toBe(beforeWrapSig);
+  expect(await storyInkSignature(page)).toBe(beforeStorySig);
+});
