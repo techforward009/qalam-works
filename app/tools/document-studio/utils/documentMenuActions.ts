@@ -66,7 +66,11 @@ export type DocumentMenuHandlers = {
   openTableInsert?: () => void;
   openImageInsert?: () => void;
   insertPageBreak?: () => void;
+  insertPageNumber?: () => void;
   insertSectionBreak?: (type: "nextPage" | "continuous") => void;
+  sendToBack?: () => void;
+  bringToFront?: () => void;
+  toggleLockObjects?: () => void;
   setDir: (dir: "rtl" | "ltr") => void;
   standardize: () => void;
   audit: () => void;
@@ -177,6 +181,15 @@ export function dispatchDocumentMenuAction(
     case "edit.find":
       handlers.find();
       return;
+    case "edit.sendBack":
+      handlers.sendToBack?.();
+      return;
+    case "edit.bringFront":
+      handlers.bringToFront?.();
+      return;
+    case "edit.lockObjects":
+      handlers.toggleLockObjects?.();
+      return;
     case "view.outline":
       handlers.toggleOutline();
       return;
@@ -234,6 +247,9 @@ export function dispatchDocumentMenuAction(
       return;
     case "insert.pageBreak":
       handlers.insertPageBreak?.();
+      return;
+    case "insert.pageNumber":
+      handlers.insertPageNumber?.();
       return;
     case "insert.sectionBreakNextPage":
       handlers.insertSectionBreak?.("nextPage");

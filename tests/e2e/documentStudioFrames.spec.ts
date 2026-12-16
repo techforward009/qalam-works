@@ -236,7 +236,6 @@ test("Urdu keeps the English window geometry and every enabled tool accepts cent
     await expect(button).toHaveAttribute("aria-pressed", "true");
   }
   const master = page.getByRole("button", { name: "Master pages", exact: true });
-  await expect(master).toBeDisabled();
-  await expect(master).toHaveAttribute("title", "Coming soon");
-  await expect(master).toHaveCSS("color", "rgb(128, 128, 128)");
+  await expect(master).toBeEnabled();
+  await expect(master).toHaveAttribute("aria-pressed", "false");
 });

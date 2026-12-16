@@ -13,6 +13,9 @@ import {
 } from "./documentSettings";
 import { defaultDocumentTitle, sanitizeDocumentTitle } from "./documentTitle";
 import { migrateAlviDocumentContent, QURAN_FONT_FALLBACK_FAMILY, isRemovedQuranFont, removedQuranFontReplacement, storedRecordUsesAlvi } from "./fontRegistry";
+import { validateMasterPages, type DocumentMasterPages } from "./masterPages";
+import { validateDocumentMasterStories, type DocumentMasterStories } from "./linkedStories";
+import { validatePageOverrides, type DocumentPageOverrides } from "./pageStacking";
 
 export const DOCUMENT_LIBRARY_SCHEMA_VERSION = 1 as const;
 export const LEGACY_DRAFT_STORAGE_KEY = "qalam-document-studio-draft";
@@ -24,6 +27,9 @@ export interface DocumentRecord {
   title: string;
   content: DocNode;
   documentSettings: DocumentStudioSettings;
+  masterPages?: DocumentMasterPages;
+  masterStories?: DocumentMasterStories;
+  pageOverrides?: DocumentPageOverrides;
   createdAt: number;
   updatedAt: number;
   schemaVersion: 1;
@@ -40,6 +46,9 @@ export interface DocumentWriteInput {
   title?: string;
   content?: DocNode;
   documentSettings?: DocumentStudioSettings;
+  masterPages?: DocumentMasterPages;
+  masterStories?: DocumentMasterStories;
+  pageOverrides?: DocumentPageOverrides;
 }
 
 export interface DocumentLibrary {
@@ -111,6 +120,11 @@ export function withRemovedQuranDefaults(
   };
 }
 
+function safeValidate<T>(raw: unknown, fn: (v: unknown) => T): T | undefined {
+  if (raw === undefined) return undefined;
+  try { return fn(raw); } catch { return undefined; }
+}
+
 export function normalizeDocumentRecord(raw: unknown, now = Date.now()): DocumentRecord | null {
   if (!raw || typeof raw !== "object") return null;
   const o = raw as Record<string, unknown>;
@@ -119,11 +133,17 @@ export function normalizeDocumentRecord(raw: unknown, now = Date.now()): Documen
   const title = sanitizeDocumentTitle(o.title) || defaultDocumentTitle(false);
   const createdAt = typeof o.createdAt === "number" ? o.createdAt : now;
   const updatedAt = typeof o.updatedAt === "number" ? o.updatedAt : createdAt;
+  const masterPages = safeValidate(o.masterPages, validateMasterPages);
+  const masterStories = safeValidate(o.masterStories, validateDocumentMasterStories);
+  const pageOverrides = safeValidate(o.pageOverrides, validatePageOverrides);
   return {
     id: o.id,
     title,
     content,
     documentSettings: withRemovedQuranDefaults(parseDocumentSettings(o.documentSettings), content, o.documentSettings),
+    ...(masterPages ? { masterPages } : {}),
+    ...(masterStories ? { masterStories } : {}),
+    ...(pageOverrides ? { pageOverrides } : {}),
     createdAt,
     updatedAt,
     schemaVersion: 1,
@@ -140,6 +160,9 @@ export function createDocumentRecord(input: DocumentWriteInput = {}, now = Date.
     title: sanitizeDocumentTitle(input.title) || defaultDocumentTitle(false),
     content,
     documentSettings,
+    ...(input.masterPages ? { masterPages: input.masterPages } : {}),
+    ...(input.masterStories ? { masterStories: input.masterStories } : {}),
+    ...(input.pageOverrides ? { pageOverrides: input.pageOverrides } : {}),
     createdAt: now,
     updatedAt: now,
     schemaVersion: 1,
@@ -186,6 +209,9 @@ export function createMemoryDocumentLibrary(seed: DocumentRecord[] = []): Docume
         documentSettings: patch.documentSettings
           ? withRemovedQuranDefaults(parseDocumentSettings(patch.documentSettings), content, patch.documentSettings)
           : current.documentSettings,
+        ...(patch.masterPages !== undefined ? { masterPages: patch.masterPages } : {}),
+        ...(patch.masterStories !== undefined ? { masterStories: patch.masterStories } : {}),
+        ...(patch.pageOverrides !== undefined ? { pageOverrides: patch.pageOverrides } : {}),
         updatedAt: Date.now(),
         schemaVersion: 1,
       };

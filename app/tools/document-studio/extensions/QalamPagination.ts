@@ -139,6 +139,16 @@ export function applyQalamPagination(
   editor.view.dispatch(tr);
 }
 
+export function requestQalamPaginationRemeasure(
+  editor: { view: EditorView } | null | undefined,
+): void {
+  if (!editor?.view || editor.view.isDestroyed) return;
+  const tr = editor.view.state.tr
+    .setMeta(QALAM_PAGINATION_REMEASURE_META, true)
+    .setMeta("addToHistory", false);
+  editor.view.dispatch(tr);
+}
+
 function ensurePaginationCss(): void {
   if (typeof document === "undefined") return;
   if (document.head.querySelector(`style[${STYLE_ATTR}]`)) return;
@@ -486,6 +496,7 @@ function createPaginationPlugin() {
       const recompute = () => {
         scheduled = false;
         if (destroyed || view.isDestroyed) return;
+        if (view.dom.closest("[data-studio-layout-suspended='true']")) return;
         const st = qalamPaginationKey.getState(view.state);
         if (!st) return;
         syncDom();

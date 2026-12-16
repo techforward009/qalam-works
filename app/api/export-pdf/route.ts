@@ -1,4 +1,26 @@
-import { filterPrintableFrames, validatePrintFrames, frameTextNode } from "../../tools/document-studio/utils/printableFrames";
+import { filterPrintableFrames, validatePrintFrames, frameTextNode, renderPrintFrame } from "../../tools/document-studio/utils/printableFrames";
+import {
+  createEmptyMasterPages,
+  hasActiveMasterSingleLineContent,
+  hasAnyMasterPageData,
+  validateMasterPages,
+  type DocumentMasterPages,
+} from "../../tools/document-studio/utils/masterPages";
+import {
+  createEmptyMasterStories,
+  validateDocumentMasterStories,
+  type DocumentMasterStories,
+} from "../../tools/document-studio/utils/linkedStories";
+import {
+  createEmptyPageOverrides,
+  hasAnyPageOverrides,
+  validatePageOverrides,
+  type DocumentPageOverrides,
+} from "../../tools/document-studio/utils/pageStacking";
+import {
+  computeDerivedMasterFlowPages,
+  materializeDocumentFramesForPages,
+} from "../../tools/document-studio/utils/masterStoryFlow";
 import { deriveDocumentTitle } from "../../tools/document-studio/utils/extractPlainText";
 import { buildPdfHeaderTemplate, buildPdfFooterTemplate } from "../../tools/document-studio/utils/pdfHeaderFooter";
 import { fontsForDocument } from "../../tools/document-studio/utils/pdfDocumentFonts";
@@ -32,6 +54,9 @@ import { clientIp, closePdfBrowser, pdfExportLimiter, type PdfExportDenied } fro
 interface ExportPdfRequestBody {
   doc: DocNode;
   frames?: unknown;
+  masterPages?: unknown;
+  masterStories?: unknown;
+  pageOverrides?: unknown;
   dir: Direction;
   settings?: DocumentStudioSettings;
 }
@@ -67,6 +92,34 @@ export async function POST(request: NextRequest) {
   try { frames = filterPrintableFrames(validatePrintFrames(body.frames)); }
   catch (error) { return NextResponse.json({ error: (error as Error).message }, { status: 400 }); }
   const settings = parseDocumentSettings(body.settings);
+  let masterPages: DocumentMasterPages | undefined;
+  let masterStories: DocumentMasterStories | undefined;
+  let pageOverrides: DocumentPageOverrides | undefined;
+  try {
+    if (body.masterPages !== undefined) masterPages = validateMasterPages(body.masterPages);
+    if (body.masterStories !== undefined) masterStories = validateDocumentMasterStories(body.masterStories);
+    if (body.pageOverrides !== undefined) pageOverrides = validatePageOverrides(body.pageOverrides);
+  } catch (error) {
+    return NextResponse.json({ error: (error as Error).message }, { status: 400 });
+  }
+  const hasMasterData = hasAnyMasterPageData(masterPages);
+  const effectiveMasterPages = masterPages ?? createEmptyMasterPages(settings.page.doubleSided === true, dir);
+  const effectiveMasterStories = masterStories ?? createEmptyMasterStories();
+  const effectivePageOverrides = pageOverrides ?? createEmptyPageOverrides();
+  const doubleSided = settings.page.doubleSided === true;
+  const masterSampleFrames = hasMasterData
+    ? filterPrintableFrames(
+        materializeDocumentFramesForPages({
+          masterPages: effectiveMasterPages,
+          masterStories: effectiveMasterStories,
+          pageOverrides: effectivePageOverrides,
+          normalFrames: [],
+          doubleSided,
+          totalPages: doubleSided ? 2 : 1,
+          firstPageNumber: settings.page.firstPageNumber,
+        }),
+      )
+    : [];
   const admission = await pdfExportLimiter.acquireSlot(request.signal);
   if (!("release" in admission)) return deniedResponse(admission);
   let browser: Awaited<ReturnType<typeof puppeteer.launch>> | null = null;
@@ -80,8 +133,9 @@ export async function POST(request: NextRequest) {
     preflightPdfSource(body.doc);
     const doc = restorePdfTextRuns(body.doc);
     preflightPdfSource(doc, { skipByteLimit: true });
-    const fontDoc = frames.length ? { ...doc, content: [...(doc.content ?? []), ...frames.filter(f => f.kind === "text").map(frameTextNode)] } : doc;
-    if (frames.length) preflightPdfSource(fontDoc);
+    const allFontFrames = [...frames, ...masterSampleFrames];
+    const fontDoc = allFontFrames.length ? { ...doc, content: [...(doc.content ?? []), ...allFontFrames.filter(f => f.kind === "text").map(frameTextNode)] } : doc;
+    if (allFontFrames.length) preflightPdfSource(fontDoc);
     const resolved = await fontsForDocument(fontDoc, dir, settings.typography);
     const digitalKhatt = resolved.fonts.faces.find(face => face.familyName === "Digital Khatt Indo-Pak");
     if (digitalKhatt && !digitalKhatt.complete) {
@@ -195,9 +249,47 @@ export async function POST(request: NextRequest) {
       physical.rightMm,
       { frames, topMarginMm: layout.margins.topMm, direction: dir, skipByLeading },
     );
-    if (frames.length) {
-      const pageCount = Math.max(inkPagination.pages, ...frames.map(f => f.page));
-      await page.evaluate(({ markup, frames, width, height, left, top, contentWidth, contentHeight, pageCount }) => {
+    const derivedMasterPagesCount = hasMasterData
+      ? computeDerivedMasterFlowPages({
+          masterPages: effectiveMasterPages,
+          masterStories: effectiveMasterStories,
+          doubleSided,
+          pageOverrides: effectivePageOverrides,
+        })
+      : 1;
+    const preservedFloorCount =
+      typeof effectivePageOverrides.preservedPageFloor === "number"
+        ? effectivePageOverrides.preservedPageFloor
+        : 1;
+    const hasPhysicalOverlays = frames.length > 0 || hasMasterData || hasAnyPageOverrides(effectivePageOverrides);
+    if (hasPhysicalOverlays) {
+      const pageCount = Math.max(
+        inkPagination.pages,
+        ...frames.map(f => f.page),
+        derivedMasterPagesCount,
+        preservedFloorCount,
+      );
+      const guardedHtmlByFrameId = new Map<string, string>();
+      frames.forEach((frame, idx) => {
+        if (guardedFrameHtml[idx] !== undefined) guardedHtmlByFrameId.set(frame.id, guardedFrameHtml[idx]);
+      });
+      const materializedUnified = filterPrintableFrames(
+        materializeDocumentFramesForPages({
+          masterPages: effectiveMasterPages,
+          masterStories: effectiveMasterStories,
+          pageOverrides: effectivePageOverrides,
+          normalFrames: frames,
+          doubleSided,
+          totalPages: pageCount,
+          firstPageNumber: settings.page.firstPageNumber,
+        }),
+      );
+      const unifiedMarkupByPage: Record<number, string[]> = {};
+      for (const frame of materializedUnified) {
+        const html = guardedHtmlByFrameId.get(frame.id) ?? renderPrintFrame(frame);
+        (unifiedMarkupByPage[frame.page] ??= []).push(html);
+      }
+      await page.evaluate(({ unifiedMarkupByPage, width, height, left, top, contentWidth, contentHeight, pageCount }) => {
         const sheets = Array.from(document.querySelectorAll<HTMLElement>("[data-pdf-ink-page]"));
         document.body.style.cssText += `;width:${width}mm;margin:0;padding:0;`;
         for (let index = 0; index < pageCount; index++) {
@@ -206,10 +298,10 @@ export async function POST(request: NextRequest) {
           const story = sheets[index];
           if (story) { story.style.cssText += `;position:absolute;left:${left}mm;top:${top}mm;width:${contentWidth}mm;height:${contentHeight}mm;break-after:auto;`; physical.append(story); }
           const layer = document.createElement("div"); layer.style.cssText = "position:absolute;inset:0;overflow:hidden;z-index:10;";
-          markup.forEach((html, i) => { if (frames[i].page === index + 1) layer.insertAdjacentHTML("beforeend", html); });
+          for (const html of unifiedMarkupByPage[index + 1] ?? []) layer.insertAdjacentHTML("beforeend", html);
           physical.append(layer); document.body.append(physical);
         }
-      }, { markup: guardedFrameHtml, frames, width: layout.widthMm, height: layout.heightMm, left: physical.leftMm, top: layout.margins.topMm, contentWidth: layout.contentWidthMm, contentHeight: layout.heightMm - layout.margins.topMm - layout.margins.bottomMm, pageCount });
+      }, { unifiedMarkupByPage, width: layout.widthMm, height: layout.heightMm, left: physical.leftMm, top: layout.margins.topMm, contentWidth: layout.contentWidthMm, contentHeight: layout.heightMm - layout.margins.topMm - layout.margins.bottomMm, pageCount });
       const textFrameWraps: Array<{ id: string; exclusions: RunAroundRect[] }> = [];
       for (const frame of frames) {
         if (frame.kind !== "text" || frame.singleLine || !frame.text.trim()) continue;
@@ -251,7 +343,7 @@ export async function POST(request: NextRequest) {
     const templateCss = fontFaceCss(templateFonts);
     await page.evaluate(async () => { await document.fonts.load('9px "Inter"'); await document.fonts.ready; });
     const digitalInkBleed = originalRuns.length > 0;
-    if (digitalInkBleed && !frames.length) await page.evaluate(({ left, right }) => {
+    if (digitalInkBleed && !hasPhysicalOverlays) await page.evaluate(({ left, right }) => {
       // Native print margins clip glyphs even when CSS overflow is visible.
       // Reserve the same space inside the body instead: text anchors, wrapping
       // width and vertical pagination stay put, but ink can paint into padding.
@@ -259,6 +351,7 @@ export async function POST(request: NextRequest) {
       document.body.style.paddingLeft = `${left}px`;
       document.body.style.paddingRight = `${right}px`;
     }, { left: physical.leftMm * 96 / 25.4, right: physical.rightMm * 96 / 25.4 });
+    const suppressLegacyHeaderFooter = hasActiveMasterSingleLineContent(masterPages, doubleSided);
     const pdfUint8Array = await page.pdf({
       width: `${layout.widthMm}mm`,
       height: `${layout.heightMm}mm`,
@@ -266,12 +359,12 @@ export async function POST(request: NextRequest) {
       preferCSSPageSize: false,
       printBackground: true,
       margin: {
-        top: frames.length ? "0mm" : `${layout.margins.topMm}mm`,
-        bottom: frames.length ? "0mm" : `${layout.margins.bottomMm}mm`,
-        left: frames.length || digitalInkBleed ? "0mm" : `${physical.leftMm}mm`,
-        right: frames.length || digitalInkBleed ? "0mm" : `${physical.rightMm}mm`,
+        top: hasPhysicalOverlays ? "0mm" : `${layout.margins.topMm}mm`,
+        bottom: hasPhysicalOverlays ? "0mm" : `${layout.margins.bottomMm}mm`,
+        left: hasPhysicalOverlays || digitalInkBleed ? "0mm" : `${physical.leftMm}mm`,
+        right: hasPhysicalOverlays || digitalInkBleed ? "0mm" : `${physical.rightMm}mm`,
       },
-      displayHeaderFooter: settings.headerFooter.headerEnabled || settings.headerFooter.footerEnabled,
+      displayHeaderFooter: !suppressLegacyHeaderFooter && (settings.headerFooter.headerEnabled || settings.headerFooter.footerEnabled),
       headerTemplate: buildPdfHeaderTemplate(settings, doc, templateCss),
       footerTemplate: buildPdfFooterTemplate(settings, templateCss),
     });

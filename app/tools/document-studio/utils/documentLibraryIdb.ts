@@ -100,6 +100,9 @@ export async function createIndexedDBDocumentLibrary(): Promise<DocumentLibrary>
         title: patch.title !== undefined ? sanitizeDocumentTitle(patch.title) || current.title : current.title,
         content,
         documentSettings,
+        ...(patch.masterPages !== undefined ? { masterPages: patch.masterPages } : {}),
+        ...(patch.masterStories !== undefined ? { masterStories: patch.masterStories } : {}),
+        ...(patch.pageOverrides !== undefined ? { pageOverrides: patch.pageOverrides } : {}),
         updatedAt: Date.now(),
         schemaVersion: 1,
       };

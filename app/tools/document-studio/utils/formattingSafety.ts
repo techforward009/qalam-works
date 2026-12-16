@@ -31,6 +31,42 @@ export function registerFrameHistory(input: FormattingInput, handler: FrameHisto
 export function runFrameHistory(input: FormattingInput, action: "undo" | "redo"): boolean {
   return frameHistories.get(input)?.[action]() ?? false;
 }
+type FrameTextInserter = (token: string) => boolean;
+const frameTextInserters = new WeakMap<FormattingInput, FrameTextInserter>();
+export function registerFrameTextInserter(input: FormattingInput, inserter: FrameTextInserter): () => void {
+  frameTextInserters.set(input, inserter);
+  return () => { if (frameTextInserters.get(input) === inserter) frameTextInserters.delete(input); };
+}
+function resolveEditableFrameInput(element: HTMLElement): FormattingInput | null {
+  const target = readFormattingTarget(element);
+  if (target) {
+    return target.owner === 'frame' && target.input && target.input.isConnected && !target.input.readOnly
+      ? target.input
+      : null;
+  }
+  const root = element.closest<HTMLElement>('[data-studio-root]');
+  const active = typeof document !== 'undefined' ? document.activeElement : null;
+  if (
+    root &&
+    (active instanceof HTMLTextAreaElement || active instanceof HTMLInputElement) &&
+    active.isConnected &&
+    !active.readOnly &&
+    active.dataset.studioTextFrame === 'true' &&
+    root.contains(active)
+  ) {
+    return active;
+  }
+  return null;
+}
+export function insertIntoFormattingFrame(element: HTMLElement, token: string): boolean {
+  const input = resolveEditableFrameInput(element);
+  if (!input) return false;
+  return frameTextInserters.get(input)?.(token) ?? false;
+}
+export function hasEditableSingleLineFormattingFrame(element: HTMLElement): boolean {
+  const input = resolveEditableFrameInput(element);
+  return Boolean(input && input.dataset.studioTextSingleLine === 'true');
+}
 export function isFormattingSurface(target: Element | null): boolean {
   return Boolean(target?.closest('[data-studio-toolbar], [role="dialog"], [role="alertdialog"], [role="listbox"], [role="menu"], [data-menu-root], [data-menu-dropdown], [data-studio-formatting-notice]'));
 }

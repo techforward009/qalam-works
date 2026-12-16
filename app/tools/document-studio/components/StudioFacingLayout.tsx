@@ -93,7 +93,7 @@ export function StudioFacingLayout({editor,geometry,zoom}:{editor:Editor|null;ge
     type Bounds={top:number;bottom:number};
     let index:{pos:number;size:number;bounds:Bounds;node:typeof view.state.doc}[]=[],indexedDoc:typeof view.state.doc|null=null,layout='';
     let boundsByNode=new WeakMap<typeof view.state.doc,Bounds>();
-    const schedule=()=>{if(!frame)frame=requestCanonicalFrame(root,()=>{frame=0;if(dead)return;
+    const schedule=()=>{if(!frame)frame=requestCanonicalFrame(root,()=>{frame=0;if(dead||root.closest("[data-studio-layout-suspended='true']"))return;
      const geometry=pageProjection(root);if(!geometry)return;
      const measuredDoc=view.state.doc;
      const decorations:Decoration[]=[],signature:string[]=[],visible=new Set<number>(),strutBlocks:HTMLElement[]=[];

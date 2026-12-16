@@ -1,12 +1,21 @@
 "use client";
-import {useLayoutEffect,type RefObject} from 'react';
+import {useLayoutEffect,useRef,type RefObject} from 'react';
 import type {Editor} from '@tiptap/react';
 import type {DocumentViewMode} from '../utils/documentView';
 export interface StudioPageAnchor {page:number;fraction:number;version:number}
 /** Preserve the visible sheet even with Arrow active (there is no caret then). */
-export function useStudioPageAnchor(editor:Editor|null,scroller:RefObject<HTMLDivElement|null>,mode:DocumentViewMode,anchor?:StudioPageAnchor|null){
+export function useStudioPageAnchor(editor:Editor|null,scroller:RefObject<HTMLDivElement|null>,mode:DocumentViewMode,anchor?:StudioPageAnchor|null,disabled=false){
+ const lastAppliedKey=useRef<string>("");
  useLayoutEffect(()=>{
-  if(!editor||mode==='pageless'||anchor?.page===0)return;let frame=0,cancelled=false;
+  if(disabled||!editor||mode==='pageless'||anchor?.page===0)return;
+  const key=`${mode}:${anchor?.version??'none'}`;
+  if(lastAppliedKey.current===key)return;
+  lastAppliedKey.current=key;
+  let frame=0,cancelled=false;
+  const rootForCancel=scroller.current;
+  const cancelOnUserScroll=()=>{cancelled=true;cancelAnimationFrame(frame);};
+  rootForCancel?.addEventListener('wheel',cancelOnUserScroll,{passive:true});
+  document.addEventListener('pointerdown',cancelOnUserScroll,true);
   const follow=(remaining:number)=>{frame=requestAnimationFrame(()=>{if(cancelled||editor.isDestroyed)return;if(remaining){follow(remaining-1);return;}
    const root=scroller.current;if(!root)return;
    const papers=root.querySelectorAll<HTMLElement>('[data-studio-page-paper]');
@@ -23,6 +32,6 @@ export function useStudioPageAnchor(editor:Editor|null,scroller:RefObject<HTMLDi
     if(c.top<v.top)root.scrollTop+=c.top-v.top-16;else if(c.bottom>v.bottom)root.scrollTop+=c.bottom-v.bottom+16;
     if(c.left<v.left)root.scrollLeft+=c.left-v.left-12;else if(c.right>v.right)root.scrollLeft+=c.right-v.right+12;
    }
-  });};follow(4);return()=>{cancelled=true;cancelAnimationFrame(frame);};
- },[editor,scroller,mode,anchor?.version]);
+  });};follow(4);return()=>{cancelled=true;cancelAnimationFrame(frame);rootForCancel?.removeEventListener('wheel',cancelOnUserScroll);document.removeEventListener('pointerdown',cancelOnUserScroll,true);};
+ },[editor,scroller,mode,anchor?.version,disabled]);
 }

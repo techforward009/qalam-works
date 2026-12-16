@@ -24,6 +24,10 @@ export interface DocumentStudioSettings {
     orientation: PageOrientation;
     customSizeMm?: CustomPageSizeMm;
     firstPageNumber?: number;
+    /** Document structure: false/absent = single Master Page; true = separate Left & Right Master Pages. */
+    doubleSided?: boolean;
+    /** InPage creation model flag: whether the automatic main-story text box was requested. */
+    automaticTextBox?: boolean;
     margins: {
       preset: MarginPresetId;
       topMm: number;
@@ -259,6 +263,8 @@ export function parseDocumentSettings(raw: unknown): DocumentStudioSettings {
       : "normal";
   const customSizeMm = parseCustomPageSizeMm(pageIn.customSizeMm);
   const firstPageNumber = typeof pageIn.firstPageNumber === "number" && Number.isInteger(pageIn.firstPageNumber) && pageIn.firstPageNumber >= 1 && pageIn.firstPageNumber <= 0xffffffff ? pageIn.firstPageNumber : undefined;
+  const doubleSided = typeof pageIn.doubleSided === "boolean" ? pageIn.doubleSided : undefined;
+  const automaticTextBox = typeof pageIn.automaticTextBox === "boolean" ? pageIn.automaticTextBox : undefined;
   const custom: PageMarginsMm = {
     topMm: Number(marginsIn.topMm),
     bottomMm: Number(marginsIn.bottomMm),
@@ -308,6 +314,8 @@ export function parseDocumentSettings(raw: unknown): DocumentStudioSettings {
       orientation,
       ...(customSizeMm ? { customSizeMm } : {}),
       ...(firstPageNumber !== undefined ? { firstPageNumber } : {}),
+      ...(doubleSided !== undefined ? { doubleSided } : {}),
+      ...(automaticTextBox !== undefined ? { automaticTextBox } : {}),
       margins: {
         preset: marginPreset,
         ...marginsResolved,

@@ -31,6 +31,9 @@ export type MenuActionId =
   | "edit.redo"
   | "edit.selectAll"
   | "edit.find"
+  | "edit.sendBack"
+  | "edit.bringFront"
+  | "edit.lockObjects"
   | "view.outline"
   | "view.quality"
   | "view.glossary"
@@ -60,6 +63,7 @@ export type MenuActionId =
   | "insert.splitTable"
   | "insert.image"
   | "insert.pageBreak"
+  | "insert.pageNumber"
   | "insert.sectionBreakNextPage"
   | "insert.sectionBreakContinuous"
   | "table.addRowBefore"
@@ -349,6 +353,7 @@ const QALAM_MENU_ITEMS: MenuDefinition[] = [
       { type: "action", id: "insert.image", labelEn: "Image…", labelUr: "تصویر…" },
       { type: "separator" },
       { type: "action", id: "insert.pageBreak", labelEn: "Page break", labelUr: "صفحہ وقفہ" },
+      { type: "action", id: "insert.pageNumber", labelEn: "Page number", labelUr: "صفحہ نمبر" },
       {
         type: "submenu",
         id: "insert.sectionBreak",
@@ -440,7 +445,7 @@ export const DOCUMENT_MENU_BAR: MenuDefinition[] = [
     ready("edit.cut", "Cut", "Ctrl+X"), ready("edit.copy", "Copy", "Ctrl+C"), soon("edit.pasteSpecial", "Paste Special…"), ready("edit.paste", "Paste", "Ctrl+V"),
     soon("edit.duplicate", "Duplicate…"), ready("edit.clear", "Clear", "Del"), ready("edit.selectAll", "Select All", "Ctrl+A"), separator,
     ready("edit.find", "Find and Replace…", "Ctrl+F"), separator,
-    soon("edit.topMost", "Top Most"), soon("edit.sendBack", "Send To Back"), soon("edit.bringFront", "Bring To Front"), soon("edit.lockGuides", "Lock Guides"), soon("edit.lockObjects", "Lock/Unlock Objects", "Ctrl+U"), separator,
+    soon("edit.topMost", "Top Most"), ready("edit.sendBack", "Send To Back"), ready("edit.bringFront", "Bring To Front"), soon("edit.lockGuides", "Lock Guides"), ready("edit.lockObjects", "Lock/Unlock Objects", "Ctrl+U"), separator,
     soon("edit.story", "Story Editor", "F2"), soon("edit.deletePage", "Delete Page…", "Alt+Del"),
     { type: "submenu", id: "edit.preferences", labelEn: "Preferences", labelUr: "ترجیحات", items: [
       soon("preferences.application", "Application…", "Alt+F11"), ready("window.settings", "Document…"), ready("preferences.typographic", "Typographic…", "F11"), soon("preferences.story", "Story Editor…"), soon("preferences.spelling", "Spelling Preferences…"),
@@ -468,7 +473,7 @@ export const DOCUMENT_MENU_BAR: MenuDefinition[] = [
     ready("format.shade", "Shade"), ready("insert.link", "Link…"),
   ] },
   { ...original("insert"), items: [
-    soon("page.date", "Date & Time…"), separator, ready("insert.pageBreak", "Page…", "Alt+Ins"), soon("page.number", "Page Number…"), separator,
+    soon("page.date", "Date & Time…"), separator, ready("insert.pageBreak", "Page…", "Alt+Ins"), ready("insert.pageNumber", "Page Number…"), separator,
     ready("insert.image", "Picture…"), ready("insert.table", "Table…"), ready("insert.splitTable", "Split Table"), separator,
     soon("page.index", "Index Entry…", "Ctrl+Alt+I"), soon("page.lock", "Object Lock…"), soon("page.footnote", "Footnote"), separator, qalamSection,
     submenu("insert", "insert.sectionBreak"),

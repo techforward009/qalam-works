@@ -58,6 +58,18 @@ import {
   type FontResolution,
 } from "./fontRegistry";
 import { segmentLine } from "../../../utils/bidi/segmentDirection";
+import {
+  hasActiveMasterSingleLineContent,
+  isMasterSideDeleted,
+  isMultiLineMasterTextBox,
+  isSingleLineMasterTextBox,
+  PAGE_NUMBER_TOKEN,
+  TOTAL_PAGES_TOKEN,
+  type DocumentMasterPages,
+  type MasterFrame,
+  type MasterPageSide,
+} from "./masterPages";
+import { getMasterBoxStoryText, type DocumentMasterStories } from "./linkedStories";
 
 // Matches app/layout.tsx's next/font Noto_Nastaliq_Urdu (the same family
 // the editor itself uses for RTL content via the `font-nastaliq` CSS
@@ -783,7 +795,71 @@ function buildDocxFooterParagraph(settings: DocumentStudioSettings, dir: Directi
   });
 }
 
-export function createDocxDocument(doc: DocNode, dir: Direction, settings: DocumentStudioSettings = defaultDocumentSettings()): Document {
+export interface DocxMasterOptions {
+  masterPages?: DocumentMasterPages;
+  masterStories?: DocumentMasterStories;
+}
+
+function buildMasterSingleLineDocxParagraph(
+  frame: MasterFrame,
+  dir: Direction,
+  settings: DocumentStudioSettings,
+): Paragraph {
+  const fontSizeHalfPt = ptToHalfPoints(frame.typography?.bodyFontSizePt ?? 10);
+  const color = hexToDocxColor(frame.textColor);
+  const alignment =
+    frame.textAlign === "left"
+      ? AlignmentType.LEFT
+      : frame.textAlign === "right"
+        ? AlignmentType.RIGHT
+        : frame.textAlign === "justify" || frame.textAlign === "justify-all"
+          ? AlignmentType.BOTH
+          : AlignmentType.CENTER;
+  const bidirectional = (frame.dir ?? dir) === "rtl" && !isPureLatinText(frame.text.replaceAll(PAGE_NUMBER_TOKEN, "").replaceAll(TOTAL_PAGES_TOKEN, ""));
+  const font = resolveHFFont(frame.text, dir, frame.typography ?? settings.typography);
+
+  const tokens = frame.text.split(/(\{\{PAGE\}\}|\{\{PAGES\}\})/g).filter((part) => part.length > 0);
+  const children: ParagraphChild[] = tokens.map((part) => {
+    if (part === PAGE_NUMBER_TOKEN) {
+      return new TextRun({ children: [PageNumber.CURRENT], font, size: fontSizeHalfPt, ...(color ? { color } : {}) });
+    }
+    if (part === TOTAL_PAGES_TOKEN) {
+      return new TextRun({ children: [PageNumber.TOTAL_PAGES], font, size: fontSizeHalfPt, ...(color ? { color } : {}) });
+    }
+    return new TextRun({ text: part, font, size: fontSizeHalfPt, ...(color ? { color } : {}) });
+  });
+
+  return new Paragraph({
+    alignment,
+    bidirectional,
+    children: children.length ? children : [new TextRun({ text: "", font, size: fontSizeHalfPt })],
+  });
+}
+
+function masterZoneParagraphs(
+  masterPages: DocumentMasterPages,
+  side: MasterPageSide,
+  zone: "header" | "footer",
+  midYmm: number,
+  dir: Direction,
+  settings: DocumentStudioSettings,
+): Paragraph[] {
+  if (isMasterSideDeleted(masterPages, side)) return [];
+  const matches = masterPages[side].frames
+    .filter((frame) => {
+      if (!isSingleLineMasterTextBox(frame) || !frame.text.trim()) return false;
+      return zone === "header" ? frame.yMm < midYmm : frame.yMm >= midYmm;
+    })
+    .sort((a, b) => a.yMm - b.yMm || a.xMm - b.xMm);
+  return matches.map((frame) => buildMasterSingleLineDocxParagraph(frame, dir, settings));
+}
+
+export function createDocxDocument(
+  doc: DocNode,
+  dir: Direction,
+  settings: DocumentStudioSettings = defaultDocumentSettings(),
+  masterOptions?: DocxMasterOptions,
+): Document {
   const ctx: NumberingContext = { configs: [], counter: 0 };
   type DocxChild = Paragraph | Table;
   type SectionChunk = { children: DocxChild[]; breakType?: "nextPage" | "continuous" };
@@ -802,6 +878,97 @@ export function createDocxDocument(doc: DocNode, dir: Direction, settings: Docum
   });
 
   const title = deriveDocumentTitle(doc);
+  const doubleSided = settings.page.doubleSided === true;
+  const masterPages = masterOptions?.masterPages;
+  const masterStories = masterOptions?.masterStories;
+
+  // Non-destructive Master Multi-Line Story export: append active non-empty
+  // Master Multi-Line shared Stories so text typed in the default or custom
+  // Master Writing Frames is fully preserved in exported DOCX files.
+  if (masterPages && masterStories) {
+    const activeSides: MasterPageSide[] = doubleSided ? ["left", "right"] : ["single"];
+    const emittedFrameIds = new Set<string>();
+    for (const side of activeSides) {
+      if (isMasterSideDeleted(masterPages, side)) continue;
+      for (const frame of masterPages[side].frames) {
+        if (!isMultiLineMasterTextBox(frame) || emittedFrameIds.has(frame.id)) continue;
+        emittedFrameIds.add(frame.id);
+        const storyText = getMasterBoxStoryText(masterStories, frame.id);
+        if (!storyText.length) continue;
+        const frameDir: Direction = frame.dir ?? dir;
+        const frameTypo = frame.typography ?? settings.typography;
+        const fontSizeHalfPt = ptToHalfPoints(frameTypo.bodyFontSizePt ?? 12);
+        const color = hexToDocxColor(frame.textColor);
+        const alignment =
+          frame.textAlign === "left"
+            ? AlignmentType.LEFT
+            : frame.textAlign === "center"
+              ? AlignmentType.CENTER
+              : frame.textAlign === "justify" || frame.textAlign === "justify-all"
+                ? AlignmentType.BOTH
+                : frameDir === "rtl"
+                  ? AlignmentType.RIGHT
+                  : AlignmentType.LEFT;
+        const lines = storyText.split("\n");
+        for (const line of lines) {
+          const font = resolveHFFont(line, frameDir, frameTypo);
+          chunks[chunks.length - 1].children.push(
+            new Paragraph({
+              alignment,
+              bidirectional: frameDir === "rtl" && !isPureLatinText(line),
+              children: [
+                new TextRun({
+                  text: line,
+                  font,
+                  size: fontSizeHalfPt,
+                  ...(color ? { color } : {}),
+                }),
+              ],
+            }),
+          );
+        }
+      }
+    }
+  }
+  const useMasterHeaderFooter = hasActiveMasterSingleLineContent(masterPages, doubleSided);
+  const pageLayoutForZones = resolvePageLayout({
+    size: settings.page.size,
+    orientation: settings.page.orientation,
+    marginPreset: settings.page.margins.preset,
+    customMargins: settings.page.margins,
+    customSizeMm: settings.page.customSizeMm,
+  });
+  const midYmm = pageLayoutForZones.heightMm / 2;
+
+  const masterHeaders = (() => {
+    if (!useMasterHeaderFooter || !masterPages) return undefined;
+    if (!doubleSided) {
+      const p = masterZoneParagraphs(masterPages, "single", "header", midYmm, dir, settings);
+      return p.length ? { default: new Header({ children: p }) } : undefined;
+    }
+    const oddP = masterZoneParagraphs(masterPages, "left", "header", midYmm, dir, settings);
+    const evenP = masterZoneParagraphs(masterPages, "right", "header", midYmm, dir, settings);
+    if (!oddP.length && !evenP.length) return undefined;
+    return {
+      default: new Header({ children: oddP.length ? oddP : [new Paragraph({ children: [] })] }),
+      even: new Header({ children: evenP.length ? evenP : [new Paragraph({ children: [] })] }),
+    };
+  })();
+
+  const masterFooters = (() => {
+    if (!useMasterHeaderFooter || !masterPages) return undefined;
+    if (!doubleSided) {
+      const p = masterZoneParagraphs(masterPages, "single", "footer", midYmm, dir, settings);
+      return p.length ? { default: new Footer({ children: p }) } : undefined;
+    }
+    const oddP = masterZoneParagraphs(masterPages, "left", "footer", midYmm, dir, settings);
+    const evenP = masterZoneParagraphs(masterPages, "right", "footer", midYmm, dir, settings);
+    if (!oddP.length && !evenP.length) return undefined;
+    return {
+      default: new Footer({ children: oddP.length ? oddP : [new Paragraph({ children: [] })] }),
+      even: new Footer({ children: evenP.length ? evenP : [new Paragraph({ children: [] })] }),
+    };
+  })();
 
   return new Document({
     // v1.3 Phase — Professional Polish: document metadata. Subject and
@@ -812,6 +979,7 @@ export function createDocxDocument(doc: DocNode, dir: Direction, settings: Docum
     creator: "Qalam Works",
     subject: "Document exported from Qalam Works Qalam Page: Urdu Editor",
     keywords: dir === "rtl" ? "Urdu, Arabic, Persian, RTL" : "English, LTR",
+    evenAndOddHeaderAndFooters: Boolean(useMasterHeaderFooter && doubleSided),
     numbering: ctx.configs.length > 0 ? { config: ctx.configs } : undefined,
     sections: chunks.map((chunk) => ({
         properties: {
@@ -837,6 +1005,9 @@ export function createDocxDocument(doc: DocNode, dir: Direction, settings: Docum
                 height: mmToTwips(resolvePageDimensions(layout.size, "portrait").heightMm),
                 orientation: layout.orientation === "landscape" ? PageOrientation.LANDSCAPE : PageOrientation.PORTRAIT,
               },
+              ...(settings.page.firstPageNumber && settings.page.firstPageNumber > 1
+                ? { pageNumbers: { start: settings.page.firstPageNumber } }
+                : {}),
               margin: (() => {
                 const physical = resolvePhysicalMargins(layout.margins, dir);
                 return {
@@ -849,7 +1020,9 @@ export function createDocxDocument(doc: DocNode, dir: Direction, settings: Docum
             };
           })(),
         },
-        headers: settings.headerFooter.headerEnabled
+        headers: useMasterHeaderFooter
+          ? masterHeaders
+          : settings.headerFooter.headerEnabled
           ? {
               default: new Header({
                 children: [
@@ -881,7 +1054,9 @@ export function createDocxDocument(doc: DocNode, dir: Direction, settings: Docum
               }),
             }
           : undefined,
-        footers: settings.headerFooter.footerEnabled
+        footers: useMasterHeaderFooter
+          ? masterFooters
+          : settings.headerFooter.footerEnabled
           ? {
               default: new Footer({
                 children: [buildDocxFooterParagraph(settings, dir)],
@@ -899,6 +1074,11 @@ export function createDocxDocument(doc: DocNode, dir: Direction, settings: Docum
  * resolve to a Blob"; the real mapping coverage lives in
  * createDocxDocument's tests.
  */
-export async function buildDocxBlob(doc: DocNode, dir: Direction, settings?: DocumentStudioSettings): Promise<Blob> {
-  return Packer.toBlob(createDocxDocument(doc, dir, settings ?? defaultDocumentSettings()));
+export async function buildDocxBlob(
+  doc: DocNode,
+  dir: Direction,
+  settings?: DocumentStudioSettings,
+  masterOptions?: DocxMasterOptions,
+): Promise<Blob> {
+  return Packer.toBlob(createDocxDocument(doc, dir, settings ?? defaultDocumentSettings(), masterOptions));
 }
