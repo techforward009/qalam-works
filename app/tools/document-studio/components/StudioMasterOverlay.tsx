@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { facingExtent, facingSlot, type PageProjection } from "../utils/facingPages";
 import type { KeyboardLayout } from "../utils/inpageKeyboard";
 import {
@@ -9,16 +9,19 @@ import {
   isMasterSideDeleted,
   isMultiLineMasterTextBox,
   isSingleLineMasterTextBox,
-  resolveMasterSingleLineText,
+  resolveMasterSingleLineResolvedRuns,
   type DocumentMasterPages,
+  type MasterFrame,
   type MasterPageSide,
 } from "../utils/masterPages";
+import type { PageNumberStyle } from "../utils/documentSettings";
 import {
   getMasterBoxStoryText,
   type DocumentMasterStories,
 } from "../utils/linkedStories";
 import {
   distributeSharedMasterStory,
+  resolveMasterStoryPageForOffset,
   spliceMasterStorySliceEdit,
   type DistributedMasterBoxStory,
 } from "../utils/masterStoryFlow";
@@ -97,6 +100,7 @@ export function StudioMasterOverlay({
   pageHeightPx,
   gapPx,
   firstPageNumber = 1,
+  pageNumberStyle,
   projection,
   zoom = 1,
   tool,
@@ -117,6 +121,7 @@ export function StudioMasterOverlay({
   pageHeightPx: number;
   gapPx: number;
   firstPageNumber?: number;
+  pageNumberStyle?: PageNumberStyle;
   projection?: PageProjection;
   zoom?: number;
   tool: StudioToolId;
@@ -132,7 +137,10 @@ export function StudioMasterOverlay({
   onMasterContextMenu?: (request: MasterInstanceContextRequest) => void;
   onMasterBoxStoryTextChange?: (masterFrameId: string, fullText: string) => void;
 }) {
+  const rootRef = useRef<HTMLDivElement>(null);
   const gestureRef = useRef<ActiveGesture | null>(null);
+  const pendingCaretRef = useRef<{ masterFrameId: string; globalOffset: number; preferNext: boolean } | null>(null);
+  const [fontEpoch, setFontEpoch] = useState(0);
   const [livePreview, setLivePreview] = useState<{
     page: number;
     masterFrameId: string;
@@ -142,7 +150,23 @@ export function StudioMasterOverlay({
     hMm: number;
   } | null>(null);
 
+  useEffect(() => {
+    const fonts = typeof document !== "undefined" ? document.fonts : undefined;
+    if (!fonts) return;
+    let cancelled = false;
+    const bump = () => {
+      if (!cancelled) setFontEpoch((n) => n + 1);
+    };
+    if (typeof fonts.addEventListener === "function") fonts.addEventListener("loadingdone", bump);
+    if (fonts.ready && typeof fonts.ready.then === "function") void fonts.ready.then(bump, () => {});
+    return () => {
+      cancelled = true;
+      if (typeof fonts.removeEventListener === "function") fonts.removeEventListener("loadingdone", bump);
+    };
+  }, []);
+
   const distributions = useMemo(() => {
+    void fontEpoch;
     const map = new Map<string, DistributedMasterBoxStory>();
     const sides: MasterPageSide[] = doubleSided ? ["left", "right"] : ["single"];
     for (const side of sides) {
@@ -165,7 +189,51 @@ export function StudioMasterOverlay({
       }
     }
     return map;
-  }, [doubleSided, masterPages, masterStories, pageCount, pageOverrides]);
+  }, [doubleSided, fontEpoch, masterPages, masterStories, pageCount, pageOverrides]);
+
+  // Keep synchronous live story/distribution snapshots so rapid consecutive keystrokes
+  // never splice against a stale slice before React commits the previous edit.
+  const liveStoryRef = useRef<{
+    fullTextById: Record<string, string>;
+    distributions: Map<string, DistributedMasterBoxStory>;
+  }>({ fullTextById: {}, distributions });
+  {
+    const fullTextById: Record<string, string> = {};
+    for (const frameId of distributions.keys()) {
+      fullTextById[frameId] = getMasterBoxStoryText(masterStories, frameId);
+    }
+    liveStoryRef.current = { fullTextById, distributions };
+  }
+
+  // After React commits a story edit or expands pageCount for overflow, move focus
+  // and caret seamlessly into the exact page slice that now owns `globalOffset`.
+  useLayoutEffect(() => {
+    const pending = pendingCaretRef.current;
+    if (!pending) return;
+    const dist = distributions.get(pending.masterFrameId);
+    if (!dist) {
+      pendingCaretRef.current = null;
+      return;
+    }
+    const target = resolveMasterStoryPageForOffset(dist, pending.globalOffset, pending.preferNext);
+    if (!target) {
+      pendingCaretRef.current = null;
+      return;
+    }
+    // If the overflow page is not mounted yet (waiting for pageCount state to grow),
+    // keep pendingCaretRef armed until the next commit mounts that page.
+    if (target.page > pageCount) return;
+    const textarea = rootRef.current?.querySelector<HTMLTextAreaElement>(
+      `[data-studio-master-page="${target.page}"][data-studio-master-frame-id="${pending.masterFrameId}"] textarea`,
+    );
+    if (!textarea) return;
+    pendingCaretRef.current = null;
+    if (document.activeElement !== textarea) {
+      textarea.focus({ preventScroll: false });
+    }
+    const clamped = Math.max(0, Math.min(target.localOffset, textarea.value.length));
+    textarea.setSelectionRange(clamped, clamped);
+  }, [distributions, masterStories, pageCount]);
 
   const hasAnyActiveFrames = useMemo(() => {
     const sides: MasterPageSide[] = doubleSided ? ["left", "right"] : ["single"];
@@ -173,6 +241,70 @@ export function StudioMasterOverlay({
   }, [doubleSided, masterPages]);
 
   if (!hasAnyActiveFrames) return null;
+
+  const commitMasterStoryEdit = (
+    mf: MasterFrame,
+    side: MasterPageSide,
+    page: number,
+    nextSliceText: string,
+    explicitLocalCaret?: number,
+  ) => {
+    if (!onMasterBoxStoryTextChange) return;
+    const liveFull = liveStoryRef.current.fullTextById[mf.id] ?? getMasterBoxStoryText(masterStories, mf.id);
+    const liveDist = liveStoryRef.current.distributions.get(mf.id) ?? distributions.get(mf.id);
+    const liveSlice = liveDist?.slicesByPage[page] ?? {
+      page,
+      text: "",
+      startOffset: liveFull.length,
+      endOffset: liveFull.length,
+      hasOverflow: false,
+    };
+
+    let localCaret = explicitLocalCaret;
+    if (localCaret === undefined) {
+      const active = document.activeElement;
+      if (active instanceof HTMLTextAreaElement) {
+        const host = active.closest("[data-studio-master-frame-id]");
+        if (
+          host?.getAttribute("data-studio-master-frame-id") === mf.id &&
+          Number(host?.getAttribute("data-studio-master-page")) === page
+        ) {
+          // If the textarea DOM already contains nextSliceText (native typing/paste),
+          // selectionStart is the exact post-edit caret; if mapped keyDown prevented default
+          // and updated via onText, compute caret from delta when active.value !== nextSliceText.
+          if (active.value === nextSliceText && active.selectionStart !== null) {
+            localCaret = active.selectionStart;
+          } else {
+            const delta = nextSliceText.length - liveSlice.text.length;
+            const prevPos = active.selectionStart ?? liveSlice.text.length;
+            localCaret = Math.max(0, Math.min(nextSliceText.length, prevPos + Math.max(0, delta)));
+          }
+        }
+      }
+    }
+    if (localCaret === undefined) localCaret = nextSliceText.length;
+
+    const updatedFull = spliceMasterStorySliceEdit(liveFull, liveSlice, nextSliceText);
+    const globalCaret = Math.max(0, Math.min(updatedFull.length, liveSlice.startOffset + localCaret));
+    const nextTotalPages = Math.max(pageCount, 1);
+    const nextDist = distributeSharedMasterStory({
+      masterFrame: mf,
+      side,
+      fullText: updatedFull,
+      doubleSided,
+      totalPages: Math.max(nextTotalPages, page + 1),
+      maxPages: Math.max(EDITOR_MAX_PAGES, nextTotalPages + 1),
+      pageOverrides,
+    });
+    liveStoryRef.current.fullTextById[mf.id] = updatedFull;
+    liveStoryRef.current.distributions.set(mf.id, nextDist);
+
+    const target = resolveMasterStoryPageForOffset(nextDist, globalCaret, true);
+    if (target && target.page !== page) {
+      pendingCaretRef.current = { masterFrameId: mf.id, globalOffset: globalCaret, preferNext: true };
+    }
+    onMasterBoxStoryTextChange(mf.id, updatedFull);
+  };
 
   const stride = pageHeightPx + gapPx;
   const safeZoom = zoom > 0 ? zoom : 1;
@@ -270,6 +402,7 @@ export function StudioMasterOverlay({
 
   return (
     <div
+      ref={rootRef}
       className="studio-no-print absolute inset-0"
       data-studio-master-overlay="true"
       style={{
@@ -425,11 +558,12 @@ export function StudioMasterOverlay({
           };
 
           if (isSingleLineMasterTextBox(mf)) {
-            const resolvedText = resolveMasterSingleLineText(mf, {
+            const resolved = resolveMasterSingleLineResolvedRuns(mf, {
               physicalPage: page,
               totalPages: pageCount,
               firstPageNumber,
               defaultScript: masterPages.defaultNumberScript,
+              pageNumberStyle,
             });
             return (
               <div
@@ -458,11 +592,12 @@ export function StudioMasterOverlay({
                 }}
               >
                 <FrameShape
-                  frame={{ ...mf, text: resolvedText }}
+                  frame={{ ...mf, text: resolved.text, textRuns: resolved.textRuns }}
                   width={width}
                   height={height}
                   active={false}
                   editable={false}
+                  masterFieldPlaceholder={false}
                   onTextFocus={() => undefined}
                   onText={() => undefined}
                   onRestore={() => undefined}
@@ -517,6 +652,32 @@ export function StudioMasterOverlay({
                   }
                   handleSelectPointerDown(event);
                 }}
+                onKeyDownCapture={(event) => {
+                  if (!editableInNormal || event.key !== "Backspace" || event.altKey || event.ctrlKey || event.metaKey) return;
+                  const target = event.target;
+                  if (!(target instanceof HTMLTextAreaElement)) return;
+                  if ((target.selectionStart ?? 0) !== 0 || (target.selectionEnd ?? 0) !== 0) return;
+                  const liveFull = liveStoryRef.current.fullTextById[mf.id] ?? fullText;
+                  const liveSlice = liveStoryRef.current.distributions.get(mf.id)?.slicesByPage[page] ?? slice;
+                  if (liveSlice.startOffset <= 0 || !onMasterBoxStoryTextChange) return;
+                  event.preventDefault();
+                  event.stopPropagation();
+                  const nextOffset = liveSlice.startOffset - 1;
+                  const updatedFull = liveFull.slice(0, nextOffset) + liveFull.slice(liveSlice.startOffset);
+                  const nextDist = distributeSharedMasterStory({
+                    masterFrame: mf,
+                    side: item.side,
+                    fullText: updatedFull,
+                    doubleSided,
+                    totalPages: Math.max(pageCount, 1),
+                    maxPages: Math.max(EDITOR_MAX_PAGES, pageCount),
+                    pageOverrides,
+                  });
+                  liveStoryRef.current.fullTextById[mf.id] = updatedFull;
+                  liveStoryRef.current.distributions.set(mf.id, nextDist);
+                  pendingCaretRef.current = { masterFrameId: mf.id, globalOffset: nextOffset, preferNext: false };
+                  onMasterBoxStoryTextChange(mf.id, updatedFull);
+                }}
                 onContextMenu={handleContextMenu}
               >
                 <StudioTextFrame
@@ -534,14 +695,10 @@ export function StudioMasterOverlay({
                   keyboardLayout={keyboardLayout}
                   onFocus={() => undefined}
                   onText={(nextSliceText) => {
-                    if (!onMasterBoxStoryTextChange) return;
-                    const updatedFull = spliceMasterStorySliceEdit(fullText, slice, nextSliceText);
-                    onMasterBoxStoryTextChange(mf.id, updatedFull);
+                    commitMasterStoryEdit(mf, item.side, page, nextSliceText);
                   }}
                   onRestore={(snap) => {
-                    if (!onMasterBoxStoryTextChange) return;
-                    const updatedFull = spliceMasterStorySliceEdit(fullText, slice, snap.text);
-                    onMasterBoxStoryTextChange(mf.id, updatedFull);
+                    commitMasterStoryEdit(mf, item.side, page, snap.text);
                   }}
                   onStyle={() => undefined}
                 />

@@ -1,4 +1,5 @@
-import { CONTENT_REPLACEMENT, readFormattingTarget, runFrameHistory, updateFormattingFrame } from "./formattingSafety";
+import { CONTENT_REPLACEMENT, readFormattingTarget, runFrameHistory, updateFormattingFrame, type FrameStylePatch } from "./formattingSafety";
+import type { InlineFormatPatch } from "./singleLineRuns";
 import type { Leading } from "./leading";
 /**
  * Shared Document Studio editor commands.
@@ -31,15 +32,18 @@ function focusedTextFrame(editor: Editor): HTMLTextAreaElement | HTMLInputElemen
   const target = readFormattingTarget(editor.view.dom);
   return target?.owner === "frame" ? target.input : null;
 }
-// Text-frame alignment follows the caret's paragraphs. Other frame styles still apply to the whole box.
-function patchFrameTypography(editor: Editor, patch: Record<string, unknown>): boolean {
+// Text-frame alignment follows the caret's paragraphs; single-line character selections apply inlineFormat to the selected range only.
+function patchFrameTypography(editor: Editor, patch: Record<string, unknown>, inlineFormat?: InlineFormatPatch): boolean {
   const input = focusedTextFrame(editor);
   if (!input) return false;
   const typography = JSON.parse(input.dataset.studioFrameTypography || "null") as Record<string, unknown> | null;
-  updateFormattingFrame(input, { typography: { ...(typography ?? defaultDocumentSettings().typography), ...patch } as DocumentStudioSettings["typography"] });
+  updateFormattingFrame(input, {
+    typography: { ...(typography ?? defaultDocumentSettings().typography), ...patch } as DocumentStudioSettings["typography"],
+    ...(inlineFormat ? { inlineFormat } : {}),
+  });
   return true;
 }
-function patchFrame(editor: Editor, patch: { textColor?: string | undefined; textAlign?: StudioTextAlign }): boolean {
+function patchFrame(editor: Editor, patch: FrameStylePatch): boolean {
   const input = focusedTextFrame(editor);
   return input ? updateFormattingFrame(input, patch) : false;
 }
@@ -392,7 +396,7 @@ function patchTextRanges(
 export function applyFontFamily(editor: Editor, family: string): void {
   if (focusedTextFrame(editor)) {
     const resolved = resolveEditorFontFamily(family, "rtl");
-    patchFrameTypography(editor, { defaultRtlFontId: resolved.fontId });
+    patchFrameTypography(editor, { defaultRtlFontId: resolved.fontId }, { fontId: resolved.fontId });
     return;
   }
   const quoted = family ? quoteEditorFontFamily(family) : null;
@@ -405,6 +409,11 @@ export function applyFontFamily(editor: Editor, family: string): void {
 
 /** Latin face only. Never written onto Urdu, and never clears the Urdu face. */
 export function applyEnglishFont(editor: Editor, family: string): void {
+  if (focusedTextFrame(editor)) {
+    const resolved = resolveEditorFontFamily(family, "ltr");
+    patchFrameTypography(editor, { defaultLtrFontId: resolved.fontId }, { fontId: resolved.fontId });
+    return;
+  }
   const clear = !family || family === "Arial Unicode MS";
   const quoted = clear ? null : quoteEditorFontFamily(family);
   const apply = (attrs: Record<string, unknown>) => {
@@ -474,7 +483,9 @@ export function applyFontSize(editor: Editor, pt: string): void {
   if (focusedTextFrame(editor)) {
     const parsed = Number(pt);
     if (!pt) return;
-    if (Number.isFinite(parsed) && parsed > 0 && parsed <= 2000) patchFrameTypography(editor, { bodyFontSizePt: parsed });
+    if (Number.isFinite(parsed) && parsed > 0 && parsed <= 2000) {
+      patchFrameTypography(editor, { bodyFontSizePt: parsed }, { fontSizePt: parsed });
+    }
     return;
   }
   if (!pt) {
@@ -485,12 +496,24 @@ export function applyFontSize(editor: Editor, pt: string): void {
 }
 
 export function toggleBold(editor: Editor): void {
+  if (focusedTextFrame(editor)) {
+    patchFrame(editor, { inlineFormat: { toggleBold: true } });
+    return;
+  }
   editor.chain().focus().toggleBold().run();
 }
 export function toggleItalic(editor: Editor): void {
+  if (focusedTextFrame(editor)) {
+    patchFrame(editor, { inlineFormat: { toggleItalic: true } });
+    return;
+  }
   editor.chain().focus().toggleItalic().run();
 }
 export function toggleUnderline(editor: Editor): void {
+  if (focusedTextFrame(editor)) {
+    patchFrame(editor, { inlineFormat: { toggleUnderline: true } });
+    return;
+  }
   editor.chain().focus().toggleUnderline().run();
 }
 export function toggleHeading(editor: Editor, level: 1 | 2 | 3 | 4): void {
@@ -681,7 +704,11 @@ export function buildDocumentStudioExample(fallbackDir: "rtl" | "ltr" = "rtl"): 
 }
 
 export function applyTextColor(editor: Editor, hex: string): void {
-  if (focusedTextFrame(editor)) { patchFrame(editor, { textColor: normalizeSafeHex(hex) ?? undefined }); return; }
+  if (focusedTextFrame(editor)) {
+    const safe = normalizeSafeHex(hex) ?? undefined;
+    patchFrame(editor, { textColor: safe, ...(safe ? { inlineFormat: { color: safe } } : {}) });
+    return;
+  }
   const safe = normalizeSafeHex(hex);
   if (!safe) {
     editor.chain().focus().unsetColor().run();

@@ -158,7 +158,11 @@ describe("Master Page Phase 1 — Acceptance Tests 1–7: Environment, Single/Do
       />,
     );
 
-    expect(document.querySelector("[data-studio-master-banner='true']")).toBeTruthy();
+    expect(document.querySelector("[data-studio-master-banner='true']")).toBeNull();
+    expect(document.querySelector("[data-studio-master-number-script='true']")).toBeNull();
+    expect(document.querySelector("[data-studio-master-delete]")).toBeNull();
+    expect(document.querySelector("[data-studio-master-exit='true']")).toBeNull();
+    expect(document.querySelector("[data-studio-master-button='true']")?.getAttribute("aria-pressed")).toBe("true");
     expect(document.querySelector("[data-studio-master-canvas='true']")).toBeTruthy();
     // Normal document surface stays mounted (no display:none) but suspended & invisible to pointer events
     const normalStack = document.querySelector("[data-studio-pages-stack='true']") as HTMLElement;

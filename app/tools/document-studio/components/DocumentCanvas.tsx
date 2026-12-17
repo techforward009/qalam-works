@@ -22,7 +22,7 @@ import { blockLeadingPt } from "../utils/autoLeading";
 import { TABLE_CELL_VERTICAL_ALIGNMENT } from "../utils/tableCellVerticalAlignment";
 import { editorFontFamilyStack } from "../utils/fontRegistry";
 import { layoutNaturalSizePx, mmToPx, resolvePhysicalMargins, type PhysicalMarginEdge, type ResolvedPageLayout } from "../utils/pageLayout";
-import type { DocumentStudioSettings } from "../utils/documentSettings";
+import { parseDocumentPreferences, type DocumentStudioSettings } from "../utils/documentSettings";
 import type { KeyboardLayout } from "../utils/inpageKeyboard";
 import type { PictureToolDefaults } from "../utils/objectAttributes";
 import { BLOCK_STYLE_EDITOR_CSS } from "../utils/documentSchema";
@@ -343,11 +343,12 @@ export default function DocumentCanvas({
   useEffect(() => {
     onPageCountChange?.(isPages ? pageCount : null);
   }, [isPages, pageCount, onPageCountChange]);
+  const docPrefs = parseDocumentPreferences(documentSettings.preferences);
   const stackHeight = isPages ? pageStackHeightPx(pageCount, natural.heightPx, PAGE_STACK_GAP_PX) : undefined;
   const baseWidth = isPages || frames.length ? natural.widthPx : Math.min(PAGELESS_MAX_WIDTH_PX, scrollerWidth || PAGELESS_MAX_WIDTH_PX);
   const projection=facing?{width:natural.widthPx,height:natural.heightPx,gap:PAGE_STACK_GAP_PX,count:pageCount}:undefined;
   const spread=projection?facingExtent(projection):null;
-  const bottomPad = 24;
+  const bottomPad = docPrefs.pasteboard.downMm === 25 ? 24 : Math.max(8, Math.round(mmToPx(docPrefs.pasteboard.downMm)));
   const zoomFactor = resolveZoomFactor(
     zoom,
     spread?.width ?? baseWidth,
@@ -361,7 +362,10 @@ export default function DocumentCanvas({
   const visualPageHeight = natural.heightPx * zoomFactor;
   const visualHeight = stackHeight ? (spread?.height ?? stackHeight) * zoomFactor : undefined;
   const pageStride = visualPageHeight + PAGE_STACK_GAP_PX * zoomFactor;
-  const guideOutset = Math.round(PASTEBOARD_GUIDE_PX * zoomFactor);
+  const guideOutset =
+    docPrefs.pasteboard.acrossPercent === 15
+      ? Math.round(PASTEBOARD_GUIDE_PX * zoomFactor)
+      : Math.round(natural.widthPx * (docPrefs.pasteboard.acrossPercent / 100) * zoomFactor);
   const contentWidth = Math.max(scrollerWidth, Math.ceil(visualWidth));
   const topPad=isPages&&!facing?24*zoomFactor:0;
   const contentHeight = Math.max(scrollerHeight, Math.ceil(topPad+(visualHeight ?? visualPageHeight)+bottomPad));
@@ -374,8 +378,10 @@ export default function DocumentCanvas({
   const pxPerMmY = pageLayout.heightMm > 0 ? visualPageHeight / pageLayout.heightMm : 0;
   const rulerSlot=projection?facingSlot(Math.min(pageCount-1,activePage-1),projection):{x:0,y:0};
   const rulerPageLeft=pageLeft+rulerSlot.x*zoomFactor,rulerPageTop=pageTop+rulerSlot.y*zoomFactor;
-  const hOrigin = dir === "rtl" ? rulerPageLeft + baseWidth*zoomFactor : rulerPageLeft;
   const hDirection: 1 | -1 = dir === "rtl" ? -1 : 1;
+  const hOrigin = (dir === "rtl" ? rulerPageLeft + baseWidth*zoomFactor : rulerPageLeft) + docPrefs.rulers.originAcrossMm * pxPerMmX * hDirection;
+  const vOrigin = rulerPageTop + docPrefs.rulers.originDownMm * pxPerMmY;
+  const guideZClass = docPrefs.guides.position === "behind" ? "z-0" : "z-30";
   const rulerLength = Math.max(contentWidth, Math.ceil(hOrigin + 80));
 
   const masterNavLayoutRef = useRef({
@@ -681,107 +687,35 @@ export default function DocumentCanvas({
       data-studio-zoom={String(zoom)}
       data-studio-zoom-factor={String(zoomFactor)}
       data-ruler-preferred-unit={rulerUnit}
+      data-studio-general-unit={docPrefs.measurementUnits.general}
+      data-studio-char-unit={docPrefs.measurementUnits.character}
+      data-studio-pasteboard-across-pct={String(docPrefs.pasteboard.acrossPercent)}
+      data-studio-pasteboard-down-mm={String(docPrefs.pasteboard.downMm)}
+      data-studio-guides-position={docPrefs.guides.position}
+      data-studio-guides-snap-mm={String(docPrefs.guides.snapDistanceMm)}
+      data-studio-ruler-origin-across-mm={String(docPrefs.rulers.originAcrossMm)}
+      data-studio-ruler-origin-down-mm={String(docPrefs.rulers.originDownMm)}
       data-qalam-pagination-owner={isPages ? "extension" : undefined}
     >
       {isPages ? <InPageToolPalette tool={tool} onTool={chooseTool} isUr={isUr} /> : null}
       <div className="flex min-h-0 min-w-0 flex-1 flex-col">
         {editingMaster && isPages ? (
-          <div
-            data-studio-master-banner="true"
-            className="studio-no-print flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[#1A3A2A]/25 bg-[#EAF2EE] px-3 py-1 text-xs text-[#1A3A2A]"
-            dir={dir}
-          >
-            <div className="flex items-center gap-2 font-semibold">
-              <span className="inline-block rounded bg-[#1A3A2A] px-1.5 py-0.5 text-[10px] font-bold text-white">M</span>
-              <span data-studio-master-mode-label="true">
-                {isUr
-                  ? doubleSided
-                    ? facing
-                      ? "ماسٹر پیج موڈ — بائیں اور دائیں (1-2/2)"
-                      : activeMasterSide === "left"
-                        ? "ماسٹر پیج موڈ — بایاں ماسٹر (1/2)"
-                        : "ماسٹر پیج موڈ — دایاں ماسٹر (2/2)"
-                    : "ماسٹر پیج موڈ (1/1)"
-                  : doubleSided
-                    ? facing
-                      ? "Master Page Mode — Left & Right (1-2/2)"
-                      : activeMasterSide === "left"
-                        ? "Master Page Mode — Left Master (1/2)"
-                        : "Master Page Mode — Right Master (2/2)"
-                    : "Master Page Mode (1/1)"}
-              </span>
-              <span className="text-[11px] font-normal text-[#1A3A2A]/80">
-                {isUr
-                  ? "متن صرف Text Box کے ذریعے درج کریں"
-                  : "Object-only canvas — use Single-Line or Multi-Line Text Boxes"}
-              </span>
-            </div>
-            <div className="flex items-center gap-1.5" dir="ltr">
-              {canMigrateLegacyHeaderFooter && onMigrateLegacyHeaderFooter ? (
-                <button
-                  type="button"
-                  data-studio-master-migrate-legacy="true"
-                  onClick={() => onMigrateLegacyHeaderFooter()}
-                  className="rounded border border-[#1A3A2A]/40 bg-white px-2 py-0.5 text-[11px] font-medium text-[#1A3A2A] hover:bg-[#F3F7F2]"
-                >
-                  {isUr ? "پرانا ہیڈر/فوٹر منتقل کریں" : "Migrate Legacy Header/Footer"}
-                </button>
-              ) : null}
-              <label className="flex items-center gap-1 text-[11px]">
-                <span>{isUr ? "ہندسے:" : "Digits:"}</span>
-                <select
-                  aria-label={isUr ? "صفحہ نمبر کے ہندسے" : "Page number digits"}
-                  data-studio-master-number-script="true"
-                  value={masterPages.defaultNumberScript}
-                  onChange={(e) => onMasterNumberScriptChange?.(e.target.value as PageNumberScript)}
-                  className="rounded border border-[#1A3A2A]/30 bg-white px-1 py-0.5 text-[11px] text-black"
-                >
-                  <option value="urdu">اردو (۰-۹)</option>
-                  <option value="english">English (0-9)</option>
-                </select>
-              </label>
-              {isMasterDoubleSpread ? (
-                <>
-                  <button
-                    type="button"
-                    data-studio-master-delete="left"
-                    disabled={isMasterSideDeleted(masterPages, "left") && masterPages.left.frames.length === 0}
-                    onClick={() => onDeleteMasterSide?.("left")}
-                    className="rounded border border-red-700/40 bg-white px-2 py-0.5 text-[11px] text-red-800 hover:bg-red-50 disabled:opacity-45"
-                  >
-                    {isUr ? "بایاں ماسٹر حذف کریں" : "Delete Left Master"}
-                  </button>
-                  <button
-                    type="button"
-                    data-studio-master-delete="right"
-                    disabled={isMasterSideDeleted(masterPages, "right") && masterPages.right.frames.length === 0}
-                    onClick={() => onDeleteMasterSide?.("right")}
-                    className="rounded border border-red-700/40 bg-white px-2 py-0.5 text-[11px] text-red-800 hover:bg-red-50 disabled:opacity-45"
-                  >
-                    {isUr ? "دایاں ماسٹر حذف کریں" : "Delete Right Master"}
-                  </button>
-                </>
-              ) : (
-                <button
-                  type="button"
-                  data-studio-master-delete={activeSingleMasterSide}
-                  disabled={isMasterSideDeleted(masterPages, activeSingleMasterSide) && masterPages[activeSingleMasterSide].frames.length === 0}
-                  onClick={() => onDeleteMasterSide?.(activeSingleMasterSide)}
-                  className="rounded border border-red-700/40 bg-white px-2 py-0.5 text-[11px] text-red-800 hover:bg-red-50 disabled:opacity-45"
-                >
-                  {isUr ? "ماسٹر پیج حذف کریں" : "Delete Master Page"}
-                </button>
-              )}
+          canMigrateLegacyHeaderFooter && onMigrateLegacyHeaderFooter ? (
+            <div
+              data-studio-master-legacy-notice="true"
+              className="studio-no-print flex shrink-0 flex-wrap items-center justify-end gap-2 border-b border-[#1A3A2A]/20 bg-[#F4F7F5] px-3 py-1 text-xs text-[#1A3A2A]"
+              dir="ltr"
+            >
               <button
                 type="button"
-                data-studio-master-exit="true"
-                onClick={() => onToggleMasterMode?.()}
-                className="rounded bg-[#1A3A2A] px-2 py-0.5 text-[11px] font-medium text-white hover:bg-[#143022]"
+                data-studio-master-migrate-legacy="true"
+                onClick={() => onMigrateLegacyHeaderFooter()}
+                className="rounded border border-[#1A3A2A]/40 bg-white px-2 py-0.5 text-[11px] font-medium text-[#1A3A2A] hover:bg-[#F3F7F2]"
               >
-                {isUr ? "نارمل صفحات پر واپس (M)" : "Exit Master Mode (M)"}
+                {isUr ? "پرانا ہیڈر/فوٹر منتقل کریں" : "Migrate Legacy Header/Footer"}
               </button>
             </div>
-          </div>
+          ) : null
         ) : showOverrideBar ? (
           <div
             data-studio-override-bar="true"
@@ -983,6 +917,7 @@ export default function DocumentCanvas({
                   pxPerMm={pxPerMmX}
                   positiveDirection={hDirection}
                   originName={dir === "rtl" ? "right" : "left"}
+                  unit={docPrefs.measurementUnits.general}
                   pageWidthMm={pageLayout.widthMm}
                   pageHeightMm={pageLayout.heightMm}
                   pageSize={pageLayout.size}
@@ -1001,11 +936,12 @@ export default function DocumentCanvas({
                 <WindowRuler
                   axis="vertical"
                   lengthPx={Math.max(1, contentHeight)}
-                  originPx={rulerPageTop}
+                  originPx={vOrigin}
                   pageStartPx={rulerPageTop}
                   pxPerMm={pxPerMmY}
                   positiveDirection={1}
                   originName="top"
+                  unit={docPrefs.measurementUnits.general}
                   pageWidthMm={pageLayout.widthMm}
                   pageHeightMm={pageLayout.heightMm}
                   pageSize={pageLayout.size}
@@ -1101,7 +1037,7 @@ export default function DocumentCanvas({
                 {isPages && !facing ? (
                   <>
                     <div
-                      className="studio-no-print pointer-events-none absolute z-0"
+                      className={`studio-no-print pointer-events-none absolute ${guideZClass}`}
                       data-studio-pasteboard-guide="left"
                       data-guide-outset={String(guideOutset)}
                       style={{
@@ -1115,7 +1051,7 @@ export default function DocumentCanvas({
                       aria-hidden
                     />
                     <div
-                      className="studio-no-print pointer-events-none absolute z-0"
+                      className={`studio-no-print pointer-events-none absolute ${guideZClass}`}
                       data-studio-pasteboard-guide="right"
                       data-guide-outset={String(guideOutset)}
                       style={{
@@ -1274,6 +1210,7 @@ export default function DocumentCanvas({
                             pageHeightPx={natural.heightPx}
                             gapPx={PAGE_STACK_GAP_PX}
                             firstPageNumber={documentSettings.page.firstPageNumber ?? 1}
+                            pageNumberStyle={documentSettings.page.pageNumberStyle}
                             projection={projection}
                             zoom={zoomFactor}
                             tool={tool}

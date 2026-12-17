@@ -14,7 +14,123 @@ import { migrateLeading, parseLeading, type Leading } from "./leading";
 import type { RunAroundCompositionSettings } from "./runAround";
 
 export type PageNumberMode = "none" | "current" | "current-total";
+export type PageNumberStyle = "decimal" | "roman-lower" | "roman-upper" | "urdu";
 export type HeaderMode = "auto-title" | "custom";
+export type GeneralMeasurementUnit = "mm" | "cm" | "in";
+export type CharacterMeasurementUnit = "pt" | "mm";
+export type GuidePosition = "front" | "behind";
+
+export const GENERAL_MEASUREMENT_UNITS: ReadonlyArray<{ value: GeneralMeasurementUnit; label: string; suffix: string }> = [
+  { value: "mm", label: "Millimeters", suffix: "mm" },
+  { value: "cm", label: "Centimeters", suffix: "cm" },
+  { value: "in", label: "Inches", suffix: "in" },
+];
+
+export const CHARACTER_MEASUREMENT_UNITS: ReadonlyArray<{ value: CharacterMeasurementUnit; label: string; suffix: string }> = [
+  { value: "pt", label: "Points", suffix: "pt" },
+  { value: "mm", label: "Millimeters", suffix: "mm" },
+];
+
+export interface DocumentPreferencesSettings {
+  measurementUnits: {
+    general: GeneralMeasurementUnit;
+    character: CharacterMeasurementUnit;
+  };
+  pasteboard: {
+    acrossPercent: number;
+    downMm: number;
+  };
+  guides: {
+    snapDistanceMm: number;
+    position: GuidePosition;
+  };
+  rulers: {
+    visible: boolean;
+    originAcrossMm: number;
+    originDownMm: number;
+  };
+}
+
+export const DEFAULT_DOCUMENT_PREFERENCES: DocumentPreferencesSettings = {
+  measurementUnits: {
+    general: "mm",
+    character: "pt",
+  },
+  pasteboard: {
+    acrossPercent: 15,
+    downMm: 25,
+  },
+  guides: {
+    snapDistanceMm: 2,
+    position: "front",
+  },
+  rulers: {
+    visible: true,
+    originAcrossMm: 0,
+    originDownMm: 0,
+  },
+};
+
+export function isValidGeneralMeasurementUnit(raw: unknown): raw is GeneralMeasurementUnit {
+  return raw === "mm" || raw === "cm" || raw === "in";
+}
+
+export function isValidCharacterMeasurementUnit(raw: unknown): raw is CharacterMeasurementUnit {
+  return raw === "pt" || raw === "mm";
+}
+
+export function parseDocumentPreferences(raw: unknown): DocumentPreferencesSettings {
+  const def = DEFAULT_DOCUMENT_PREFERENCES;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return {
+      measurementUnits: { ...def.measurementUnits },
+      pasteboard: { ...def.pasteboard },
+      guides: { ...def.guides },
+      rulers: { ...def.rulers },
+    };
+  }
+  const o = raw as Record<string, unknown>;
+  const mu = o.measurementUnits && typeof o.measurementUnits === "object" ? (o.measurementUnits as Record<string, unknown>) : {};
+  const pb = o.pasteboard && typeof o.pasteboard === "object" ? (o.pasteboard as Record<string, unknown>) : {};
+  const gd = o.guides && typeof o.guides === "object" ? (o.guides as Record<string, unknown>) : {};
+  const rl = o.rulers && typeof o.rulers === "object" ? (o.rulers as Record<string, unknown>) : {};
+
+  const clampNum = (v: unknown, min: number, max: number, fallback: number): number => {
+    if (typeof v !== "number" || !Number.isFinite(v)) return fallback;
+    return Math.round(Math.min(max, Math.max(min, v)) * 100) / 100;
+  };
+
+  return {
+    measurementUnits: {
+      general: isValidGeneralMeasurementUnit(mu.general) ? mu.general : def.measurementUnits.general,
+      character: isValidCharacterMeasurementUnit(mu.character) ? mu.character : def.measurementUnits.character,
+    },
+    pasteboard: {
+      acrossPercent: clampNum(pb.acrossPercent, 0, 200, def.pasteboard.acrossPercent),
+      downMm: clampNum(pb.downMm, 0, 500, def.pasteboard.downMm),
+    },
+    guides: {
+      snapDistanceMm: clampNum(gd.snapDistanceMm, 0, 50, def.guides.snapDistanceMm),
+      position: gd.position === "behind" ? "behind" : "front",
+    },
+    rulers: {
+      visible: typeof rl.visible === "boolean" ? rl.visible : def.rulers.visible,
+      originAcrossMm: clampNum(rl.originAcrossMm, -1000, 1000, def.rulers.originAcrossMm),
+      originDownMm: clampNum(rl.originDownMm, -1000, 1000, def.rulers.originDownMm),
+    },
+  };
+}
+
+export const PAGE_NUMBER_STYLES: ReadonlyArray<{ value: PageNumberStyle; label: string }> = [
+  { value: "decimal", label: "1 2 3" },
+  { value: "roman-lower", label: "i ii iii" },
+  { value: "roman-upper", label: "I II III" },
+  { value: "urdu", label: "Urdu Number" },
+];
+
+export function isValidPageNumberStyle(raw: unknown): raw is PageNumberStyle {
+  return raw === "decimal" || raw === "roman-lower" || raw === "roman-upper" || raw === "urdu";
+}
 
 export interface DocumentStudioSettings {
   version: 1;
@@ -24,6 +140,8 @@ export interface DocumentStudioSettings {
     orientation: PageOrientation;
     customSizeMm?: CustomPageSizeMm;
     firstPageNumber?: number;
+    /** Document Preferences -> Page Number -> Style (InPage 2009 compatible). */
+    pageNumberStyle?: PageNumberStyle;
     /** Document structure: false/absent = single Master Page; true = separate Left & Right Master Pages. */
     doubleSided?: boolean;
     /** InPage creation model flag: whether the automatic main-story text box was requested. */
@@ -58,6 +176,8 @@ export interface DocumentStudioSettings {
   };
   /** Optional document-level Run Around composition controls. Absent defaults to both false. */
   runAround?: RunAroundCompositionSettings;
+  /** Optional document-level InPage 2009 Document Preferences (units, pasteboard, guides, rulers). */
+  preferences?: DocumentPreferencesSettings;
 }
 
 export const SETTINGS_STORAGE_KEY = "qalam-document-studio-settings-v1";
@@ -263,6 +383,7 @@ export function parseDocumentSettings(raw: unknown): DocumentStudioSettings {
       : "normal";
   const customSizeMm = parseCustomPageSizeMm(pageIn.customSizeMm);
   const firstPageNumber = typeof pageIn.firstPageNumber === "number" && Number.isInteger(pageIn.firstPageNumber) && pageIn.firstPageNumber >= 1 && pageIn.firstPageNumber <= 0xffffffff ? pageIn.firstPageNumber : undefined;
+  const pageNumberStyle = isValidPageNumberStyle(pageIn.pageNumberStyle) ? pageIn.pageNumberStyle : undefined;
   const doubleSided = typeof pageIn.doubleSided === "boolean" ? pageIn.doubleSided : undefined;
   const automaticTextBox = typeof pageIn.automaticTextBox === "boolean" ? pageIn.automaticTextBox : undefined;
   const custom: PageMarginsMm = {
@@ -306,6 +427,11 @@ export function parseDocumentSettings(raw: unknown): DocumentStudioSettings {
       }
     : undefined;
 
+  const preferences =
+    o.preferences && typeof o.preferences === "object" && !Array.isArray(o.preferences)
+      ? parseDocumentPreferences(o.preferences)
+      : undefined;
+
   return {
     version: 1,
     presetId,
@@ -314,6 +440,7 @@ export function parseDocumentSettings(raw: unknown): DocumentStudioSettings {
       orientation,
       ...(customSizeMm ? { customSizeMm } : {}),
       ...(firstPageNumber !== undefined ? { firstPageNumber } : {}),
+      ...(pageNumberStyle !== undefined ? { pageNumberStyle } : {}),
       ...(doubleSided !== undefined ? { doubleSided } : {}),
       ...(automaticTextBox !== undefined ? { automaticTextBox } : {}),
       margins: {
@@ -356,6 +483,7 @@ export function parseDocumentSettings(raw: unknown): DocumentStudioSettings {
       pageNumbers,
     },
     ...(runAround && Object.keys(runAround).length > 0 ? { runAround } : {}),
+    ...(preferences ? { preferences } : {}),
   };
 }
 
@@ -386,4 +514,77 @@ export function clearDocumentSettings(): void {
   } catch {
     // ignore
   }
+}
+
+export const DOCUMENT_PAGE_NUMBER_PREFS_KEY = "qalam-document-studio-page-number-defaults-v1";
+
+export interface DocumentPageNumberPreferences {
+  firstPageNumber: number;
+  pageNumberStyle: PageNumberStyle;
+  preferences?: DocumentPreferencesSettings;
+}
+
+export function loadDefaultDocumentPageNumberPreferences(): DocumentPageNumberPreferences | null {
+  if (typeof window === "undefined") return null;
+  try {
+    const raw = localStorage.getItem(DOCUMENT_PAGE_NUMBER_PREFS_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    const firstPageNumber =
+      typeof parsed.firstPageNumber === "number" &&
+      Number.isInteger(parsed.firstPageNumber) &&
+      parsed.firstPageNumber >= 1 &&
+      parsed.firstPageNumber <= 9999
+        ? parsed.firstPageNumber
+        : 1;
+    const pageNumberStyle: PageNumberStyle = isValidPageNumberStyle(parsed.pageNumberStyle)
+      ? parsed.pageNumberStyle
+      : "decimal";
+    const preferences =
+      parsed.preferences && typeof parsed.preferences === "object"
+        ? parseDocumentPreferences(parsed.preferences)
+        : undefined;
+    return {
+      firstPageNumber,
+      pageNumberStyle,
+      ...(preferences ? { preferences } : {}),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function saveDefaultDocumentPageNumberPreferences(prefs: DocumentPageNumberPreferences): void {
+  if (typeof window === "undefined") return;
+  const safe: DocumentPageNumberPreferences = {
+    firstPageNumber:
+      Number.isInteger(prefs.firstPageNumber) && prefs.firstPageNumber >= 1 && prefs.firstPageNumber <= 9999
+        ? prefs.firstPageNumber
+        : 1,
+    pageNumberStyle: isValidPageNumberStyle(prefs.pageNumberStyle) ? prefs.pageNumberStyle : "decimal",
+    ...(prefs.preferences ? { preferences: parseDocumentPreferences(prefs.preferences) } : {}),
+  };
+  try {
+    localStorage.setItem(DOCUMENT_PAGE_NUMBER_PREFS_KEY, JSON.stringify(safe));
+  } catch {
+    // quota / private mode — ignore
+  }
+}
+
+export function applyDefaultDocumentPageNumberPreferences(
+  settings: DocumentStudioSettings,
+): DocumentStudioSettings {
+  const saved = loadDefaultDocumentPageNumberPreferences();
+  if (!saved) return settings;
+  return {
+    ...settings,
+    page: {
+      ...settings.page,
+      ...(settings.page.firstPageNumber === undefined ? { firstPageNumber: saved.firstPageNumber } : {}),
+      ...(settings.page.pageNumberStyle === undefined ? { pageNumberStyle: saved.pageNumberStyle } : {}),
+    },
+    ...(settings.preferences === undefined && saved.preferences
+      ? { preferences: parseDocumentPreferences(saved.preferences) }
+      : {}),
+  };
 }

@@ -4,13 +4,19 @@ import { Plugin, PluginKey } from '@tiptap/pm/state';
 import { isPictureBox } from '../components/StudioObjectLayer';
 import type { DocumentStudioSettings } from './documentSettings';
 import type { StudioTextAlign } from './documentCommands';
+import type { InlineFormatPatch } from './singleLineRuns';
 
 /** Read-only visual subscribers must follow the same ownership as the guard. */
 export const FORMATTING_TARGET_CHANGE = 'studio-formatting-target-change';
 type FormattingInput = HTMLTextAreaElement | HTMLInputElement;
 type FormattingTarget = Readonly<{ owner: 'story' | 'frame' | 'none'; input: FormattingInput | null }>;
 const targets = new WeakMap<HTMLElement, FormattingTarget>();
-type FrameStylePatch = { typography?: DocumentStudioSettings['typography']; textColor?: string | undefined; textAlign?: StudioTextAlign };
+export type FrameStylePatch = {
+  typography?: DocumentStudioSettings['typography'];
+  textColor?: string | undefined;
+  textAlign?: StudioTextAlign;
+  inlineFormat?: InlineFormatPatch;
+};
 const frameStyleUpdaters = new WeakMap<FormattingInput, (patch: FrameStylePatch) => void>();
 export function registerFrameStyleUpdater(input: FormattingInput, updater: (patch: FrameStylePatch) => void): () => void {
   frameStyleUpdaters.set(input, updater);
@@ -197,8 +203,10 @@ export function installFormattingSafety(editor: Editor, reject: () => void, clea
     // Toolbar widgets are formatting controls; language choice is processing
     // configuration, not text formatting. Menus/dialogs have their own checks.
     if (!target.closest('[data-studio-toolbar]') || target.closest('[data-studio-document-language]')) return;
+    const isSingleLineFrame = owner === 'frame' && input?.isConnected && !input.readOnly && input.dataset.studioTextSingleLine === 'true';
     const supportedFrameControl = target.closest('[data-studio-font-family], [data-studio-font-size], [data-studio-size-list], [data-studio-leading], [data-studio-geom="leading"], [data-studio-geom="leading-icon"], [data-studio-colour], [data-studio-colour-list], [data-studio-colour-option], [data-studio-color-swatch], [data-studio-text-color], [data-studio-text-color-button], [data-studio-text-color-palette], [data-studio-geom="align-left"], [data-studio-geom="align-right"], [data-studio-geom="align-center"], [data-studio-geom="align-justify"], [data-studio-geom="align-full"]');
-    if (owner === 'frame' && supportedFrameControl && input?.isConnected && !input.readOnly) return;
+    const supportedSingleLineControl = isSingleLineFrame && Boolean(target.closest('[data-studio-geom="bold"], [data-studio-geom="italic"], [data-studio-latin-font]'));
+    if ((owner === 'frame' && supportedFrameControl && input?.isConnected && !input.readOnly) || supportedSingleLineControl) return;
     if (event.type === 'click' && !target.closest('button')) return;
     if (!canFormat()) cancel(event);
   };
@@ -212,9 +220,17 @@ export function installFormattingSafety(editor: Editor, reject: () => void, clea
     const shortcut = (event.ctrlKey || event.metaKey) &&
       (['b','i','u','h','g'].includes(event.key.toLowerCase()) || (event.altKey && ['l','r','c','j','f'].includes(event.key.toLowerCase())));
     const frameAlignShortcut = event.altKey && (event.ctrlKey || event.metaKey) && ['l','r','c','j'].includes(event.key.toLowerCase());
+    const singleLineCharShortcut =
+      owner === 'frame' &&
+      input?.isConnected &&
+      !input.readOnly &&
+      input.dataset.studioTextSingleLine === 'true' &&
+      !event.altKey &&
+      (event.ctrlKey || event.metaKey) &&
+      ['b', 'i', 'u'].includes(event.key.toLowerCase());
     const supportedCommit = target.closest('[data-studio-font-size], [data-studio-leading]');
     const fieldCommit = event.key === 'Enter' && target.closest('[data-studio-toolbar]') && !(owner === 'frame' && supportedCommit);
-    if ((shortcut && !(owner === 'frame' && frameAlignShortcut)) || fieldCommit) { if (!canFormat()) cancel(event); }
+    if ((shortcut && !(owner === 'frame' && (frameAlignShortcut || singleLineCharShortcut))) || fieldCommit) { if (!canFormat()) cancel(event); }
   };
   const typing = (event: Event) => {
     control(event);

@@ -16,7 +16,7 @@
  */
 
 import type { StudioFrame, FrameKind } from "../components/StudioObjectLayer";
-import type { DocumentStudioSettings } from "./documentSettings";
+import type { DocumentStudioSettings, PageNumberStyle } from "./documentSettings";
 import type { Leading } from "./leading";
 import type { ParagraphAlign } from "./paragraphAlign";
 import type { BorderPatternId } from "./borderPatterns";
@@ -25,6 +25,7 @@ import { normalizeSafeHex } from "./studioColors";
 import { resolvePageLayout, resolvePhysicalMargins } from "./pageLayout";
 import { validRunAroundFields } from "./runAround";
 import { isParagraphAlignList } from "./paragraphAlign";
+import { isValidFrameTextRuns, resolveSingleLineRunsForPage, type FrameTextRun } from "./singleLineRuns";
 
 export type MasterPageSide = "single" | "left" | "right";
 export type MasterPageMode = "single" | "double-sided";
@@ -506,6 +507,60 @@ export function formatPageNumberDigits(value: number, script: PageNumberScript):
   return ascii.replace(/[0-9]/g, (digit) => URDU_DIGITS[Number(digit)]);
 }
 
+const ROMAN_NUMERALS: ReadonlyArray<readonly [number, string]> = [
+  [1000, "M"],
+  [900, "CM"],
+  [500, "D"],
+  [400, "CD"],
+  [100, "C"],
+  [90, "XC"],
+  [50, "L"],
+  [40, "XL"],
+  [10, "X"],
+  [9, "IX"],
+  [5, "V"],
+  [4, "IV"],
+  [1, "I"],
+];
+
+export function formatRomanNumeral(value: number, uppercase: boolean): string {
+  const safe = Math.floor(Number.isFinite(value) ? value : 0);
+  if (safe < 1 || safe > 3999) return String(Math.max(0, safe));
+  let remainder = safe;
+  let out = "";
+  for (const [n, sym] of ROMAN_NUMERALS) {
+    while (remainder >= n) {
+      out += sym;
+      remainder -= n;
+    }
+  }
+  return uppercase ? out : out.toLowerCase();
+}
+
+export function formatPageNumber(value: number, style: PageNumberStyle): string {
+  switch (style) {
+    case "roman-lower":
+      return formatRomanNumeral(value, false);
+    case "roman-upper":
+      return formatRomanNumeral(value, true);
+    case "urdu":
+      return formatPageNumberDigits(value, "urdu");
+    case "decimal":
+    default:
+      return formatPageNumberDigits(value, "english");
+  }
+}
+
+export function resolveEffectivePageNumberStyle(
+  pageNumberStyle: PageNumberStyle | undefined,
+  frameScript: PageNumberScript | undefined,
+  defaultScript: PageNumberScript,
+): PageNumberStyle {
+  if (pageNumberStyle) return pageNumberStyle;
+  const script = frameScript ?? defaultScript;
+  return script === "urdu" ? "urdu" : "decimal";
+}
+
 export function resolveDisplayedPageNumber(
   physicalPage1Based: number,
   firstPageNumber = 1,
@@ -527,16 +582,50 @@ export function resolveMasterSingleLineText(
     totalPages: number;
     firstPageNumber?: number;
     defaultScript: PageNumberScript;
+    pageNumberStyle?: PageNumberStyle;
   },
 ): string {
   if (!isSingleLineMasterTextBox(frame)) return "";
   if (!frameContainsPageNumberToken(frame.text)) return frame.text;
-  const script = frame.pageNumberScript ?? options.defaultScript;
+  const style = resolveEffectivePageNumberStyle(
+    options.pageNumberStyle,
+    frame.pageNumberScript,
+    options.defaultScript,
+  );
   const displayedPage = resolveDisplayedPageNumber(options.physicalPage, options.firstPageNumber);
   const displayedTotal = resolveDisplayedPageNumber(Math.max(1, options.totalPages), options.firstPageNumber);
   return frame.text
-    .replaceAll(PAGE_NUMBER_TOKEN, formatPageNumberDigits(displayedPage, script))
-    .replaceAll(TOTAL_PAGES_TOKEN, formatPageNumberDigits(displayedTotal, script));
+    .replaceAll(PAGE_NUMBER_TOKEN, formatPageNumber(displayedPage, style))
+    .replaceAll(TOTAL_PAGES_TOKEN, formatPageNumber(displayedTotal, style));
+}
+
+/**
+ * Resolves both text AND inline character runs (`textRuns`) of a Single-Line Master box
+ * for a physical page, preserving every run's authored font/size/bold/italic/color.
+ */
+export function resolveMasterSingleLineResolvedRuns(
+  frame: Pick<MasterFrame, "kind" | "singleLine" | "text" | "textRuns" | "pageNumberScript">,
+  options: {
+    physicalPage: number;
+    totalPages: number;
+    firstPageNumber?: number;
+    defaultScript: PageNumberScript;
+    pageNumberStyle?: PageNumberStyle;
+  },
+): { text: string; textRuns?: FrameTextRun[] } {
+  if (!isSingleLineMasterTextBox(frame)) return { text: "" };
+  const style = resolveEffectivePageNumberStyle(
+    options.pageNumberStyle,
+    frame.pageNumberScript,
+    options.defaultScript,
+  );
+  const displayedPage = resolveDisplayedPageNumber(options.physicalPage, options.firstPageNumber);
+  const displayedTotal = resolveDisplayedPageNumber(Math.max(1, options.totalPages), options.firstPageNumber);
+  return resolveSingleLineRunsForPage(frame.text, frame.textRuns, (token) =>
+    token === PAGE_NUMBER_TOKEN
+      ? formatPageNumber(displayedPage, style)
+      : formatPageNumber(displayedTotal, style),
+  );
 }
 
 /**
@@ -550,6 +639,7 @@ export function resolvePageNumberFieldsForPage(options: {
   physicalPage: number;
   totalPages: number;
   firstPageNumber?: number;
+  pageNumberStyle?: PageNumberStyle;
 }): Array<{ masterFrameId: string; side: MasterPageSide; resolvedText: string }> {
   const side = resolveMasterSideForPage(options.physicalPage, options.doubleSided);
   if (isMasterSideDeleted(options.masterPages, side)) return [];
@@ -565,6 +655,7 @@ export function resolvePageNumberFieldsForPage(options: {
         totalPages: options.totalPages,
         firstPageNumber: options.firstPageNumber,
         defaultScript: options.masterPages.defaultNumberScript,
+        pageNumberStyle: options.pageNumberStyle,
       }),
     });
   }
@@ -1091,6 +1182,9 @@ export function validateMasterFrame(raw: unknown): MasterFrame {
   }
   if (raw.paragraphAligns !== undefined && !isParagraphAlignList(raw.paragraphAligns)) {
     throw new Error("Invalid Master frame paragraph alignment.");
+  }
+  if (raw.textRuns !== undefined && !isValidFrameTextRuns(raw.textRuns)) {
+    throw new Error("Invalid Master frame inline text runs.");
   }
   if (!validRunAroundFields(raw)) {
     throw new Error("Invalid Master frame Run Around fields.");

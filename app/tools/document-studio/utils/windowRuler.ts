@@ -31,13 +31,53 @@ export function calculateWindowRulerTicks(args: {
   originPx: number;
   pxPerMm: number;
   positiveDirection: 1 | -1;
+  unit?: "mm" | "cm" | "in";
 }): WindowRulerTick[] {
-  const { lengthPx, originPx, pxPerMm, positiveDirection } = args;
+  const { lengthPx, originPx, pxPerMm, positiveDirection, unit = "mm" } = args;
   if (!(lengthPx > 0) || !(pxPerMm > 0.25)) return [];
   const mmAt = (x: number) => ((x - originPx) / pxPerMm) * positiveDirection;
   const lo = Math.min(mmAt(0), mmAt(lengthPx)) - 1;
   const hi = Math.max(mmAt(0), mmAt(lengthPx)) + 1;
   const ticks: WindowRulerTick[] = [];
+
+  if (unit === "in") {
+    const stepMm = 25.4 / 8; // 1/8 inch micro ticks, 1/2 inch minor, 1 inch major
+    const startIdx = Math.floor(lo / stepMm);
+    const endIdx = Math.ceil(hi / stepMm);
+    for (let idx = startIdx; idx <= endIdx; idx += 1) {
+      const mm = idx * stepMm;
+      const offsetPx = originPx + (mm / positiveDirection) * pxPerMm;
+      if (offsetPx < -0.5 || offsetPx > lengthPx + 0.5) continue;
+      const labelled = idx % 8 === 0;
+      const half = idx % 4 === 0;
+      ticks.push({
+        offsetPx,
+        mm,
+        kind: labelled ? "major" : half ? "minor" : "micro",
+        label: labelled ? String(idx / 8) : undefined,
+      });
+    }
+    return ticks;
+  }
+
+  if (unit === "cm") {
+    const start = Math.floor(lo / 2) * 2;
+    const end = Math.ceil(hi / 2) * 2;
+    for (let mm = start; mm <= end; mm += 2) {
+      const offsetPx = originPx + (mm / positiveDirection) * pxPerMm;
+      if (offsetPx < -0.5 || offsetPx > lengthPx + 0.5) continue;
+      const labelled = mm % 10 === 0;
+      const five = mm % 5 === 0;
+      ticks.push({
+        offsetPx,
+        mm,
+        kind: labelled ? "major" : five ? "minor" : "micro",
+        label: labelled ? String(mm / 10) : undefined,
+      });
+    }
+    return ticks;
+  }
+
   const start = Math.floor(lo / 2) * 2;
   const end = Math.ceil(hi / 2) * 2;
   for (let mm = start; mm <= end; mm += 2) {

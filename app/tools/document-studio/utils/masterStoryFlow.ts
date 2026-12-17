@@ -20,15 +20,135 @@ import {
   isMasterSideDeleted,
   isMultiLineMasterTextBox,
   isSingleLineMasterTextBox,
-  resolveMasterSingleLineText,
+  resolveMasterSingleLineResolvedRuns,
   type DocumentMasterPages,
   type MasterFrame,
   type MasterPageSide,
 } from "./masterPages";
+import type { PageNumberStyle } from "./documentSettings";
 import { getMasterBoxStoryText, type DocumentMasterStories } from "./linkedStories";
 import { resolvePageRenderStack, type DocumentPageOverrides } from "./pageStacking";
 
 const PT_PER_MM = 72 / 25.4;
+const PX_PER_MM = 96 / 25.4;
+
+let domMeasureHost: HTMLDivElement | null = null;
+const domSliceCache = new Map<string, number>();
+const DOM_SLICE_CACHE_LIMIT = 400;
+
+function getDomMeasureHost(): HTMLDivElement | null {
+  if (typeof document === "undefined" || !document.body) return null;
+  if (!domMeasureHost || !domMeasureHost.isConnected) {
+    const el = document.createElement("div");
+    el.setAttribute("aria-hidden", "true");
+    el.setAttribute("data-studio-master-measure-host", "true");
+    el.style.position = "fixed";
+    el.style.left = "-99999px";
+    el.style.top = "0px";
+    el.style.visibility = "hidden";
+    el.style.pointerEvents = "none";
+    el.style.boxSizing = "border-box";
+    el.style.overflow = "hidden";
+    el.style.whiteSpace = "pre-wrap";
+    el.style.overflowWrap = "break-word";
+    el.style.textIndent = "0";
+    el.style.tabSize = "8";
+    el.style.fontKerning = "auto";
+    el.style.fontVariantLigatures = "normal";
+    el.style.fontFeatureSettings = "normal";
+    el.style.unicodeBidi = "plaintext";
+    el.style.margin = "0";
+    document.body.appendChild(el);
+    domMeasureHost = el;
+  }
+  return domMeasureHost;
+}
+
+/**
+ * Measures the exact end offset in `fullText` (starting at `startOffset`) that visually
+ * fits inside a Multi-Line Master Text Box using the browser's actual font shaping and
+ * line wrapping (matching `StudioTextFrame.tsx` CSS).
+ *
+ * Returns `null` in SSR / non-layout environments (e.g. happy-dom where clientHeight === 0),
+ * allowing `distributeSharedMasterStory` to fall back cleanly to `consumeOneBoxSlice`.
+ */
+export function measureMasterBoxSliceEndInDom(
+  fullText: string,
+  startOffset: number,
+  frame: Pick<MasterFrame, "wMm" | "hMm" | "typography" | "borderPattern" | "textAlign" | "dir">,
+): number | null {
+  const len = fullText.length;
+  if (startOffset >= len) return len;
+  const host = getDomMeasureHost();
+  if (!host) return null;
+
+  const typo = frame.typography ?? {
+    ...defaultDocumentSettings().typography,
+    defaultRtlFontId: "jameel-noori-nastaleeq" as const,
+  };
+  const family = editorFontFamilyStack(typo.defaultRtlFontId);
+  const leadingPt = Math.max(8, blockLeadingPt({ type: "paragraph" }, family, typo, frame.dir ?? "rtl"));
+  const fontSizePt = Math.max(6, typo.bodyFontSizePt || 12);
+  const widthPx = Math.max(1, frame.wMm * PX_PER_MM);
+  const heightPx = Math.max(1, frame.hMm * PX_PER_MM);
+  const borderCss = frame.borderPattern === "none" ? "none" : "1px solid transparent";
+  const fontStatus = typeof document !== "undefined" && "fonts" in document ? document.fonts.status : "";
+
+  const cacheKey = `${widthPx.toFixed(2)}|${heightPx.toFixed(2)}|${borderCss}|${family}|${fontSizePt}|${leadingPt.toFixed(2)}|${frame.textAlign ?? ""}|${fontStatus}|${startOffset}|${fullText}`;
+  const cached = domSliceCache.get(cacheKey);
+  if (cached !== undefined) return cached;
+
+  host.style.width = `${widthPx}px`;
+  host.style.height = `${heightPx}px`;
+  host.style.border = borderCss;
+  host.style.padding = "2px";
+  host.style.fontFamily = family;
+  host.style.fontSize = `${fontSizePt}pt`;
+  host.style.lineHeight = `${leadingPt}pt`;
+  host.style.direction = frame.dir === "ltr" ? "ltr" : "rtl";
+  host.style.textAlign = frame.textAlign === "justify-all" ? "justify" : (frame.textAlign ?? "");
+
+  // In non-layout test environments (happy-dom/jsdom), clientHeight/scrollHeight are 0.
+  const clientH = host.clientHeight;
+  if (clientH <= 0 || host.clientWidth <= 0) return null;
+
+  const fits = (end: number): boolean => {
+    const chunk = fullText.slice(startOffset, end);
+    host.textContent = chunk.endsWith("\n") ? `${chunk}\u200b` : chunk;
+    return host.scrollHeight <= clientH + 1;
+  };
+
+  let result: number;
+  if (fits(len)) {
+    result = len;
+  } else {
+    let lo = startOffset + 1;
+    let hi = len;
+    while (lo < hi) {
+      const mid = Math.ceil((lo + hi) / 2);
+      if (fits(mid)) lo = mid;
+      else hi = mid - 1;
+    }
+    let breakAt = lo;
+    if (breakAt < len && !/\s/.test(fullText[breakAt])) {
+      for (let i = breakAt; i > startOffset; i -= 1) {
+        if (/\s/.test(fullText[i - 1])) {
+          breakAt = i;
+          break;
+        }
+      }
+    }
+    result = Math.max(startOffset + 1, Math.min(len, breakAt));
+  }
+
+  host.textContent = "";
+  if (domSliceCache.size >= DOM_SLICE_CACHE_LIMIT) {
+    const oldest = domSliceCache.keys().next().value;
+    if (oldest !== undefined) domSliceCache.delete(oldest);
+  }
+  domSliceCache.set(cacheKey, result);
+  return result;
+}
 
 export interface MasterBoxSlice {
   page: number;
@@ -87,8 +207,10 @@ export function estimateMasterBoxCapacity(frame: Pick<MasterFrame, "wMm" | "hMm"
   const innerWidthPt = Math.max(12, (frame.wMm - insets.leftMm - insets.rightMm - 0.6) * PT_PER_MM);
   const innerHeightPt = Math.max(leadingPt, (frame.hMm - insets.topMm - insets.bottomMm - 0.6) * PT_PER_MM);
 
-  // Urdu/Arabic Nastaliq glyphs average ~0.46em advance; conservative 0.52em avoids clipping.
-  const avgCharWidthPt = fontSizePt * 0.52;
+  // Calibrated fallback when real browser DOM layout isn't available (SSR / PDF / unit tests):
+  // Nastaliq ligatures average ~0.26–0.32em advance; Naskh/Latin average ~0.46em.
+  const isNastaliq = /nastal/i.test(family) || /nastal/i.test(typo.defaultRtlFontId);
+  const avgCharWidthPt = fontSizePt * (isNastaliq ? 0.30 : 0.46);
   const charsPerLine = Math.max(4, Math.floor(innerWidthPt / avgCharWidthPt));
   const maxLines = Math.max(1, Math.floor(innerHeightPt / leadingPt));
   return { maxLines, charsPerLine };
@@ -165,8 +287,10 @@ export function distributeSharedMasterStory(options: {
   totalPages: number;
   maxPages?: number;
   pageOverrides?: DocumentPageOverrides;
+  useDomMeasurement?: boolean;
 }): DistributedMasterBoxStory {
   const { masterFrame, side, fullText, doubleSided, pageOverrides } = options;
+  const useDomMeasurement = options.useDomMeasurement !== false;
   const maxPages = Math.max(1, options.maxPages ?? EDITOR_MAX_PAGES);
   const defaultCap = estimateMasterBoxCapacity(masterFrame);
 
@@ -200,19 +324,27 @@ export function distributeSharedMasterStory(options: {
       continue;
     }
 
-    const cap =
+    const effectiveFrame =
       ov && (ov.wMm !== undefined || ov.hMm !== undefined)
-        ? estimateMasterBoxCapacity({
+        ? {
             ...masterFrame,
             wMm: ov.wMm ?? masterFrame.wMm,
             hMm: ov.hMm ?? masterFrame.hMm,
-          })
-        : defaultCap;
+          }
+        : masterFrame;
+    const cap =
+      effectiveFrame === masterFrame
+        ? defaultCap
+        : estimateMasterBoxCapacity(effectiveFrame);
 
     const startOffset = cursor;
-    const endOffset = cursor < fullText.length
-      ? consumeOneBoxSlice(fullText, cursor, cap.maxLines, cap.charsPerLine)
-      : cursor;
+    let endOffset = cursor;
+    if (cursor < fullText.length) {
+      const domEnd = useDomMeasurement
+        ? measureMasterBoxSliceEndInDom(fullText, cursor, effectiveFrame)
+        : null;
+      endOffset = domEnd ?? consumeOneBoxSlice(fullText, cursor, cap.maxLines, cap.charsPerLine);
+    }
     const sliceText = fullText.slice(startOffset, endOffset);
     cursor = endOffset;
 
@@ -254,6 +386,42 @@ export function distributeSharedMasterStory(options: {
     requiredPages,
     hasTrailingOverflow: cursor < fullText.length,
   };
+}
+
+/**
+ * Resolves which physical page slice owns `globalOffset` inside a distributed
+ * shared Master Story, returning `{ page, localOffset }` so focus and caret
+ * transfer seamlessly when typing or backspacing crosses a page boundary.
+ */
+export function resolveMasterStoryPageForOffset(
+  dist: DistributedMasterBoxStory,
+  globalOffset: number,
+  preferNextOnBoundary = true,
+): { page: number; localOffset: number } | null {
+  const ordered = Object.values(dist.slicesByPage).sort((a, b) => a.page - b.page);
+  if (!ordered.length) return null;
+  const clamped = Math.max(0, globalOffset);
+
+  for (let i = 0; i < ordered.length; i += 1) {
+    const slice = ordered[i];
+    const next = ordered[i + 1];
+    // Skip suppressed zero-width slices in the middle if another active slice follows.
+    if (slice.startOffset === slice.endOffset && next && next.startOffset === slice.startOffset) {
+      continue;
+    }
+    if (clamped >= slice.startOffset && clamped < slice.endOffset) {
+      return { page: slice.page, localOffset: clamped - slice.startOffset };
+    }
+    if (clamped === slice.endOffset) {
+      if (preferNextOnBoundary && next && next.startOffset === clamped && next.endOffset > next.startOffset) {
+        return { page: next.page, localOffset: 0 };
+      }
+      return { page: slice.page, localOffset: clamped - slice.startOffset };
+    }
+  }
+
+  const last = ordered[ordered.length - 1];
+  return { page: last.page, localOffset: Math.max(0, last.text.length) };
 }
 
 /**
@@ -323,6 +491,7 @@ export function materializeDocumentFramesForPages(options: {
   doubleSided: boolean;
   totalPages: number;
   firstPageNumber?: number;
+  pageNumberStyle?: PageNumberStyle;
 }): StudioFrame[] {
   const totalPages = Math.max(1, Math.floor(options.totalPages) || 1);
   const sides: MasterPageSide[] = options.doubleSided ? ["left", "right"] : ["single"];
@@ -365,21 +534,27 @@ export function materializeDocumentFramesForPages(options: {
       }
       const mf = item.frame;
       let resolvedText = mf.text;
+      let resolvedRuns = mf.textRuns;
       if (isSingleLineMasterTextBox(mf)) {
-        resolvedText = resolveMasterSingleLineText(mf, {
+        const resolved = resolveMasterSingleLineResolvedRuns(mf, {
           physicalPage: page,
           totalPages,
           firstPageNumber: options.firstPageNumber,
           defaultScript: options.masterPages.defaultNumberScript,
+          pageNumberStyle: options.pageNumberStyle,
         });
+        resolvedText = resolved.text;
+        resolvedRuns = resolved.textRuns;
       } else if (isMultiLineMasterTextBox(mf)) {
         resolvedText = distributions.get(mf.id)?.slicesByPage[page]?.text ?? "";
+        resolvedRuns = undefined;
       }
       output.push({
         ...mf,
         id: `__master_p${page}_${mf.id}`,
         page,
         text: resolvedText,
+        ...(resolvedRuns ? { textRuns: resolvedRuns } : { textRuns: undefined }),
         // Master boxes in Phase 1 are overlays/containers and must not alter normal Run Around.
         runAround: false,
       });

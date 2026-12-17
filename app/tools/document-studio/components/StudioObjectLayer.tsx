@@ -26,6 +26,7 @@ import { DEFAULT_PICTURE_TOOL_DEFAULTS, type PictureToolDefaults } from "../util
 import { resolveBorderStrokes, type BorderPatternId } from "../utils/borderPatterns";
 import { isRunAroundBox } from "../utils/runAroundFlow";
 import { masterFacingExtent, masterFacingPadding, masterFacingSlot } from "../utils/masterPages";
+import type { FrameTextRun } from "../utils/singleLineRuns";
 
 export type FrameKind =
   | "rect"
@@ -48,6 +49,8 @@ export type StudioFrame = {
   /** Line runs the other diagonal when true. */
   flip: boolean;
   text: string;
+  /** Optional inline character runs for Single-Line text boxes (including styled dynamic page numbers). */
+  textRuns?: FrameTextRun[];
   typography?: DocumentStudioSettings["typography"];
   textColor?: string;
   textAlign?: StudioTextAlign;
@@ -620,10 +623,10 @@ export function StudioObjectLayer({
     },
   }));
 
-  const updateFrame = (id: string, patch: Partial<Omit<StudioFrame, "paragraphAligns" | "textAlign">> & { textAlign?: StudioTextAlign | null; paragraphAligns?: ParagraphAlign[] | null }, source?: "gesture" | "sync") => {
+  const updateFrame = (id: string, patch: Partial<Omit<StudioFrame, "paragraphAligns" | "textAlign" | "textRuns">> & { textAlign?: StudioTextAlign | null; paragraphAligns?: ParagraphAlign[] | null; textRuns?: FrameTextRun[] | null }, source?: "gesture" | "sync") => {
     emitFrames(framesRef.current.map((frame) => {
       if (frame.id !== id) return frame;
-      const { paragraphAligns, textAlign, ...rest } = patch;
+      const { paragraphAligns, textAlign, textRuns, ...rest } = patch;
       const next: StudioFrame = { ...frame, ...rest };
       if (paragraphAligns !== undefined) {
         if (paragraphAligns === null) delete next.paragraphAligns;
@@ -632,6 +635,10 @@ export function StudioObjectLayer({
       if (textAlign !== undefined) {
         if (textAlign === null) delete next.textAlign;
         else next.textAlign = textAlign;
+      }
+      if (textRuns !== undefined) {
+        if (textRuns === null || textRuns.length === 0) delete next.textRuns;
+        else next.textRuns = textRuns;
       }
       return next;
     }), source);
@@ -1064,7 +1071,7 @@ export function StudioObjectLayer({
               (event.currentTarget.closest("[data-studio-objects]") as HTMLElement | null)?.setPointerCapture(event.pointerId);
             }}
           >
-            <FrameShape frame={frame} width={width} height={height} active={active} editable={allowTextEdit} showNoneBorderGuide={masterMode} keyboardLayout={keyboardLayout} historyBridge={frameHistoryBridge} wrapExclusions={!masterMode && frame.kind === "text" ? runAroundFrameExclusionsPx(frame, wrappingFramesForTarget(frames, frame.id, runAroundComposition)) : undefined} skipByLeading={runAroundComposition?.skipByLeading === true} onTextFocus={() => setSelected([])} onText={(next, edit) => { if (!allowTextEdit) return; const current = framesRef.current.find((item) => item.id === frame.id); updateFrame(frame.id, current ? paragraphTextPatch(current, next, edit) : { text: next }); }} onAutoHeight={(nextHMm) => { const current = framesRef.current.find((item) => item.id === frame.id); if (!current || !current.singleLine || !shouldSyncSingleLineHeightMm(current.hMm, nextHMm)) return; updateFrame(frame.id, { hMm: nextHMm }, "sync"); }} onRestore={(snap) => updateFrame(frame.id, snap)} onStyle={(patch) => updateFrame(frame.id, frame.singleLine && patch.typography && !frame.text.trim() ? { ...patch, hMm: singleLineOuterHeightMm(patch.typography) } : patch)} />
+            <FrameShape frame={frame} width={width} height={height} active={active} editable={allowTextEdit} masterFieldPlaceholder={masterMode} showNoneBorderGuide={masterMode} keyboardLayout={keyboardLayout} historyBridge={frameHistoryBridge} wrapExclusions={!masterMode && frame.kind === "text" ? runAroundFrameExclusionsPx(frame, wrappingFramesForTarget(frames, frame.id, runAroundComposition)) : undefined} skipByLeading={runAroundComposition?.skipByLeading === true} onTextFocus={() => setSelected([])} onText={(next, edit, nextRuns) => { if (!allowTextEdit) return; const current = framesRef.current.find((item) => item.id === frame.id); const basePatch = current ? paragraphTextPatch(current, next, edit) : { text: next }; updateFrame(frame.id, nextRuns !== undefined ? { ...basePatch, textRuns: nextRuns } : basePatch); }} onAutoHeight={(nextHMm) => { const current = framesRef.current.find((item) => item.id === frame.id); if (!current || !current.singleLine || !shouldSyncSingleLineHeightMm(current.hMm, nextHMm)) return; updateFrame(frame.id, { hMm: nextHMm }, "sync"); }} onRestore={(snap) => updateFrame(frame.id, snap)} onStyle={(patch) => updateFrame(frame.id, frame.singleLine && patch.typography && !frame.text.trim() ? { ...patch, hMm: singleLineOuterHeightMm(patch.typography) } : patch)} />
             {isMasterMultiLineFrame ? (
               <div
                 aria-hidden="true"
@@ -1220,6 +1227,7 @@ export function FrameShape({
   wrapExclusions,
   skipByLeading,
   showNoneBorderGuide = false,
+  masterFieldPlaceholder = false,
 }: {
   frame: StudioFrame;
   active: boolean;
@@ -1227,18 +1235,19 @@ export function FrameShape({
   width: number;
   height: number;
   onTextFocus: () => void;
-  onText: (text: string, edit?: TextEditRange) => void;
+  onText: (text: string, edit?: TextEditRange, textRuns?: FrameTextRun[] | null) => void;
   onAutoHeight?: (heightMm: number) => void;
   onRestore: (snap: { text: string; textAlign?: StudioTextAlign | null; paragraphAligns?: ParagraphAlign[] | null }) => void;
-  onStyle: (patch: Partial<Pick<StudioFrame, "typography" | "textColor">> & { textAlign?: StudioTextAlign | null; paragraphAligns?: ParagraphAlign[] | null }) => void;
+  onStyle: (patch: Partial<Pick<StudioFrame, "typography" | "textColor">> & { textAlign?: StudioTextAlign | null; paragraphAligns?: ParagraphAlign[] | null; textRuns?: FrameTextRun[] | null }) => void;
   keyboardLayout?: KeyboardLayout | null;
   historyBridge?: StudioFrameHistoryBridge;
   wrapExclusions?: readonly RunAroundRect[];
   skipByLeading?: boolean;
   showNoneBorderGuide?: boolean;
+  masterFieldPlaceholder?: boolean;
 }) {
   if (frame.kind === "text") {
-    return <StudioTextFrame frameId={frame.id} historyBridge={historyBridge} text={frame.text} singleLine={frame.singleLine} frameWidthMm={frame.wMm} frameHeightMm={frame.hMm} onAutoHeight={onAutoHeight} paragraphAligns={frame.paragraphAligns} typography={frame.typography} textColor={frame.textColor} backgroundColor={frame.backgroundColor} borderPattern={frame.borderPattern} showNoneBorderGuide={showNoneBorderGuide} textAlign={frame.textAlign} keyboardLayout={keyboardLayout} editable={editable} wrapExclusions={wrapExclusions} skipByLeading={skipByLeading} onFocus={onTextFocus} onText={onText} onRestore={onRestore} onStyle={onStyle} />;
+    return <StudioTextFrame frameId={frame.id} historyBridge={historyBridge} text={frame.text} textRuns={frame.textRuns} singleLine={frame.singleLine} masterFieldPlaceholder={masterFieldPlaceholder} frameWidthMm={frame.wMm} frameHeightMm={frame.hMm} onAutoHeight={onAutoHeight} paragraphAligns={frame.paragraphAligns} typography={frame.typography} textColor={frame.textColor} backgroundColor={frame.backgroundColor} borderPattern={frame.borderPattern} showNoneBorderGuide={showNoneBorderGuide} textAlign={frame.textAlign} keyboardLayout={keyboardLayout} editable={editable} wrapExclusions={wrapExclusions} skipByLeading={skipByLeading} onFocus={onTextFocus} onText={onText} onRestore={onRestore} onStyle={onStyle} />;
   }
   // Pixel-space geometry: the 1px stroke is centred on half-pixel edges.
   const hasExplicitNonePattern = frame.borderPattern === "none";

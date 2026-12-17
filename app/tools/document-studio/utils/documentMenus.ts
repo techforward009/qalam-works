@@ -12,7 +12,9 @@ export type MenuActionId =
   | "file.close"
   | "file.exit"
   | "format.character"
+  | "preferences.document"
   | "preferences.typographic"
+  | "edit.deletePage"
   | "format.paragraph"
   | "text.tableLayout"
   | "text.tableFormat"
@@ -446,9 +448,9 @@ export const DOCUMENT_MENU_BAR: MenuDefinition[] = [
     soon("edit.duplicate", "Duplicate…"), ready("edit.clear", "Clear", "Del"), ready("edit.selectAll", "Select All", "Ctrl+A"), separator,
     ready("edit.find", "Find and Replace…", "Ctrl+F"), separator,
     soon("edit.topMost", "Top Most"), ready("edit.sendBack", "Send To Back"), ready("edit.bringFront", "Bring To Front"), soon("edit.lockGuides", "Lock Guides"), ready("edit.lockObjects", "Lock/Unlock Objects", "Ctrl+U"), separator,
-    soon("edit.story", "Story Editor", "F2"), soon("edit.deletePage", "Delete Page…", "Alt+Del"),
+    soon("edit.story", "Story Editor", "F2"), ready("edit.deletePage", "Delete Page…", "Alt+Del"),
     { type: "submenu", id: "edit.preferences", labelEn: "Preferences", labelUr: "ترجیحات", items: [
-      soon("preferences.application", "Application…", "Alt+F11"), ready("window.settings", "Document…"), ready("preferences.typographic", "Typographic…", "F11"), soon("preferences.story", "Story Editor…"), soon("preferences.spelling", "Spelling Preferences…"),
+      soon("preferences.application", "Application…", "Alt+F11"), ready("preferences.document", "Document…", "Ctrl+F11"), ready("preferences.typographic", "Typographic…", "F11"), soon("preferences.story", "Story Editor…"), soon("preferences.spelling", "Spelling Preferences…"),
     ] }, separator, qalamSection,
     ready("edit.redo", "Redo", "Ctrl+Shift+Z"),
   ] },
@@ -489,7 +491,7 @@ export const DOCUMENT_MENU_BAR: MenuDefinition[] = [
   { ...original("window"), items: [
     soon("window.cascade", "Cascade"), soon("window.tile", "Tile"), soon("window.closeAll", "Close All"), separator,
     soon("window.ribbon", "Ribbon", "F12"), ready("window.page", "Page", "Alt+F12"), soon("window.view", "View", "Ctrl+F12"), separator, qalamSection,
-    ready("window.outline", "Outline"), ready("window.quality", "Quality"),
+    ready("window.outline", "Outline"), ready("window.quality", "Quality"), ready("window.settings", "Settings"),
   ] },
   { ...original("help"), items: [
     soon("help.index", "Index…"), ready("help.shortcuts", "Short Cuts…"), soon("help.using", "Using Help…"), separator,

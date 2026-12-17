@@ -1,6 +1,6 @@
 /** @vitest-environment happy-dom */
 
-import { cleanup, fireEvent, render } from "@testing-library/react";
+import { act, cleanup, fireEvent, render } from "@testing-library/react";
 import { Packer } from "docx";
 import JSZip from "jszip";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -45,7 +45,11 @@ import {
   computeDerivedMasterFlowPages,
   distributeSharedMasterStory,
   materializeDocumentFramesForPages,
+  resolveMasterStoryPageForOffset,
 } from "../app/tools/document-studio/utils/masterStoryFlow";
+import { applyObjectGeometry } from "../app/tools/document-studio/utils/objectAttributes";
+import { StudioPictureContextMenu } from "../app/tools/document-studio/components/StudioPictureContextMenu";
+import { FormatDialog } from "../app/tools/document-studio/components/StudioObjectRibbon";
 import {
   createEmptyMasterStories,
   getMasterBoxStoryText,
@@ -1069,5 +1073,158 @@ describe("Master Page Phase 2 Correction — Default Writing Frame, White Backgr
     expect(mats.filter((f) => f.id.includes("mf-recreated-body"))).toHaveLength(3);
     expect(mats.filter((f) => f.id === "local-p2-text").map((f) => f.page)).toEqual([2]);
     expect(getMasterBoxStoryText(recreatedStories, wfId)).toBe("");
+  });
+});
+
+describe("Master Page Phase 2 Bug-Fix Regressions — Issue 1 (Object... Context Menu) & Issue 2 (Urdu Text Integrity)", () => {
+  it("Issue 1: Object... context menu is enabled for a single selected Master frame, disabled without a valid single target, and FormatDialog updates the intended Master object only", () => {
+    const settings = defaultDocumentSettings();
+    const mp = createDefaultMasterPages(settings, "rtl");
+    const wf = mp.single.frames[0];
+    const onAction = vi.fn();
+
+    // 1. Right-click on single selected Master frame -> Object... MUST be enabled!
+    const { rerender } = render(
+      <StudioPictureContextMenu
+        toolMode="arrow"
+        getDisabledIds={(mode, frameId) => {
+          const disabled = new Set<"zoom" | "importPicture" | "selectAll" | "cut" | "copy" | "clear" | "paste" | "object">();
+          if (mode === "arrow-empty") {
+            disabled.add("object");
+            return disabled;
+          }
+          const targets = mp.single.frames.filter((f) => f.id === frameId);
+          if (targets.length !== 1) disabled.add("object");
+          return disabled;
+        }}
+        onZoom={vi.fn()}
+        onAction={onAction}
+      />,
+    );
+
+    act(() => {
+      window.dispatchEvent(
+        new CustomEvent("studio-picture-context", {
+          detail: { id: wf.id, x: 120, y: 120, tool: "select" },
+        }),
+      );
+    });
+    const objItem = document.querySelector("[data-picture-menu='object']") as HTMLButtonElement;
+    expect(objItem).toBeTruthy();
+    expect(objItem.disabled).toBe(false);
+    fireEvent.click(objItem);
+    expect(onAction).toHaveBeenCalledWith("object", wf.id, "arrow");
+
+    // 2. Without a valid single selection (multi-selected / unknown id) -> Object... stays disabled
+    rerender(
+      <StudioPictureContextMenu
+        toolMode="arrow"
+        getDisabledIds={(_mode, frameId) => {
+          const disabled = new Set<"zoom" | "importPicture" | "selectAll" | "cut" | "copy" | "clear" | "paste" | "object">();
+          const targets = mp.single.frames.filter((f) => f.id === frameId);
+          if (targets.length !== 1) disabled.add("object");
+          return disabled;
+        }}
+        onZoom={vi.fn()}
+        onAction={onAction}
+      />,
+    );
+    act(() => {
+      window.dispatchEvent(
+        new CustomEvent("studio-picture-context", {
+          detail: { id: "non-existent-id", x: 140, y: 140, tool: "select" },
+        }),
+      );
+    });
+    const disabledObj = document.querySelector("[data-picture-menu='object']") as HTMLButtonElement;
+    expect(disabledObj).toBeTruthy();
+    expect(disabledObj.disabled).toBe(true);
+
+    // 3. FormatDialog edits the Master frame geometry & background without mutating normal frames
+    const returnFocus = { current: null as HTMLElement | null };
+    let appliedMaster = wf;
+    render(
+      <FormatDialog
+        frame={wf}
+        returnFocus={returnFocus}
+        onCancel={vi.fn()}
+        onApply={(patch) => {
+          const updated = applyObjectGeometry(wf, patch);
+          if (updated) appliedMaster = { ...wf, ...updated, page: 1 };
+        }}
+      />,
+    );
+    const widthInput = document.querySelector("[data-studio-format-object-dialog='true'] input[aria-label='Width']") as HTMLInputElement;
+    expect(widthInput).toBeTruthy();
+    fireEvent.change(widthInput, { target: { value: "150mm" } });
+    const form = document.querySelector("[data-studio-format-object-dialog='true']") as HTMLFormElement;
+    fireEvent.submit(form);
+    expect(appliedMaster.wMm).toBeCloseTo(150, 2);
+    expect(appliedMaster.id).toBe(wf.id);
+    expect(appliedMaster.kind).toBe("text");
+    expect(appliedMaster.singleLine).toBe(false);
+  });
+
+  it("Issue 2: exact Urdu phrase 'مواہب الرحمن فی تفسیر القرآن' never loses words in Nastaliq Master Multi-Line frames, preserves order across genuine overflow, and round-trips through QPG v2", () => {
+    const phrase = "مواہب الرحمن فی تفسیر القرآن";
+    const settings = defaultDocumentSettings();
+    const mp = createDefaultMasterPages(settings, "rtl");
+    const wfId = DEFAULT_MASTER_WRITING_FRAME_IDS.single;
+
+    // 1. Even in a compact 55mm x 12mm Nastaliq Multi-Line Master frame, the full 28-char phrase stays intact on Page 1
+    const compactFrame: MasterFrame = {
+      ...mp.single.frames[0],
+      wMm: 55,
+      hMm: 12,
+      typography: { ...settings.typography, defaultRtlFontId: "jameel-noori-nastaleeq", bodyFontSizePt: 12 },
+    };
+    const compactDist = distributeSharedMasterStory({
+      masterFrame: compactFrame,
+      side: "single",
+      fullText: phrase,
+      doubleSided: false,
+      totalPages: 2,
+      useDomMeasurement: false,
+    });
+    expect(compactDist.slicesByPage[1].text).toBe(phrase);
+    expect(compactDist.requiredPages).toBe(1);
+
+    // 2. When text genuinely overflows a very narrow box onto Page 2, resolveMasterStoryPageForOffset moves caret to Page 2 cleanly (zero reversal)
+    const tinyFrame: MasterFrame = { ...compactFrame, wMm: 22, hMm: 10 };
+    const overflowDist = distributeSharedMasterStory({
+      masterFrame: tinyFrame,
+      side: "single",
+      fullText: phrase,
+      doubleSided: false,
+      totalPages: 3,
+      useDomMeasurement: false,
+    });
+    const combined =
+      (overflowDist.slicesByPage[1]?.text ?? "") +
+      (overflowDist.slicesByPage[2]?.text ?? "") +
+      (overflowDist.slicesByPage[3]?.text ?? "");
+    expect(combined).toBe(phrase);
+    expect(overflowDist.requiredPages).toBeGreaterThan(1);
+    const p1End = overflowDist.slicesByPage[1].endOffset;
+    const caretTarget = resolveMasterStoryPageForOffset(overflowDist, p1End + 1, true);
+    expect(caretTarget?.page).toBe(2);
+    expect(caretTarget?.localOffset).toBe(1);
+
+    // 3. Default writing frame + QPG v2 round-trip preserves exact character-for-character phrase
+    const stories = updateMasterBoxStoryText(createEmptyMasterStories(), wfId, phrase, "rtl");
+    const qpgDoc: QpgDocument = {
+      title: "Urdu Integrity",
+      content: { type: "doc", content: [{ type: "paragraph", content: [] }] },
+      frames: [],
+      documentSettings: settings,
+      minimumPages: 1,
+      columns: { count: 1, gutterMm: 0 },
+      viewMode: "pages",
+      masterPages: mp,
+      masterStories: stories,
+      pageOverrides: createEmptyPageOverrides(),
+    };
+    const reopened = deserializeQpg(serializeQpg(qpgDoc));
+    expect(getMasterBoxStoryText(reopened.masterStories!, wfId)).toBe(phrase);
   });
 });

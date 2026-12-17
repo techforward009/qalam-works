@@ -9,6 +9,7 @@ import { normalizeSafeHex } from './studioColors';
 import { cssBorderStyleForPattern, isValidBorderPattern, resolveBorderStrokes } from './borderPatterns';
 import { validRunAroundFields } from './runAround';
 import { normalizeSingleLineText } from './singleLineFrame';
+import { isValidFrameTextRuns } from './singleLineRuns';
 
 export const PRINT_FRAME_LIMITS = { count: 200, pages: 100, mm: 2000, text: 10000, totalText: 50000 } as const;
 const kinds = new Set([
@@ -41,6 +42,7 @@ export function validatePrintFrames(input: unknown): StudioFrame[] {
     if (f.textColor !== undefined && !normalizeSafeHex(f.textColor)) throw new Error('Invalid drawing frame text color; export blocked');
     if (f.textAlign !== undefined && !['left', 'center', 'right', 'justify', 'justify-all'].includes(f.textAlign)) throw new Error('Invalid drawing frame text alignment; export blocked');
     if (f.paragraphAligns !== undefined && !isParagraphAlignList(f.paragraphAligns)) throw new Error('Invalid drawing frame paragraph alignment; export blocked');
+    if (f.textRuns !== undefined && !isValidFrameTextRuns(f.textRuns)) throw new Error('Invalid drawing frame inline text runs; export blocked');
     if (f.singleLine !== undefined && typeof f.singleLine !== 'boolean') throw new Error('Invalid drawing frame single-line flag; export blocked');
     if (f.borderWidthMm !== undefined && (typeof f.borderWidthMm !== 'number' || !Number.isFinite(f.borderWidthMm) || f.borderWidthMm <= 0 || f.borderWidthMm > PRINT_FRAME_LIMITS.mm)) throw new Error('Invalid drawing frame border width; export blocked');
     if (f.borderPattern !== undefined && !isValidBorderPattern(f.borderPattern)) throw new Error('Invalid drawing frame border pattern; export blocked');
@@ -75,6 +77,7 @@ export function validatePrintFrames(input: unknown): StudioFrame[] {
       ...(f.textColor !== undefined ? { textColor: normalizeSafeHex(f.textColor)! } : {}),
       ...(f.textAlign !== undefined ? { textAlign: f.textAlign } : {}),
       ...(f.paragraphAligns !== undefined ? { paragraphAligns: f.paragraphAligns } : {}),
+      ...(f.textRuns !== undefined ? { textRuns: f.textRuns } : {}),
       ...(f.singleLine !== undefined ? { singleLine: f.singleLine } : {}),
       ...(f.imageSrc !== undefined ? { imageSrc: f.imageSrc } : {}),
       ...(f.imageName !== undefined ? { imageName: f.imageName } : {}),
@@ -111,6 +114,28 @@ export function frameTypography(frame: StudioFrame) {
 }
 export function frameTextNode(frame: StudioFrame): DocNode {
   const t = frameTypography(frame);
+  if (frame.singleLine && frame.textRuns && frame.textRuns.length > 0) {
+    const content: DocNode[] = frame.textRuns
+      .filter((r) => r.text.length > 0)
+      .map((r) => {
+        const fontId = r.format?.fontId ?? t.defaultRtlFontId;
+        const sizePt = r.format?.fontSizePt ?? t.bodyFontSizePt;
+        return {
+          type: 'text',
+          text: normalizeSingleLineText(r.text),
+          marks: [
+            {
+              type: 'textStyle',
+              attrs: {
+                fontFamily: getFontById(fontId).editorFamily,
+                fontSize: `${sizePt}pt`,
+              },
+            },
+          ],
+        };
+      });
+    return { type: 'paragraph', attrs: { dir: 'rtl' }, content };
+  }
   const text = frame.singleLine ? normalizeSingleLineText(frame.text) : frame.text;
   return { type: 'paragraph', attrs: { dir: 'rtl' }, content: [{ type: 'text', text, marks: [{ type: 'textStyle', attrs: { fontFamily: getFontById(t.defaultRtlFontId).editorFamily, fontSize: `${t.bodyFontSizePt}pt` } }] }] };
 }
@@ -143,7 +168,12 @@ export function renderPrintFrame(frame: StudioFrame, textHtml?: string): string 
   const geometry = `position:absolute;left:${frame.xMm}mm;top:${frame.yMm}mm;width:${w}mm;height:${h}mm;box-sizing:border-box;${rotated ? `transform:rotate(${-angle1}deg);transform-origin:50% 50%;` : ''}`;
   const attr = `data-print-frame="${frame.kind}" data-print-frame-id="${escape(frame.id)}" data-print-frame-page="${frame.page}"`;
   if (frame.kind === 'text') {
-    const t = frameTypography(frame), family = getFontById(t.defaultRtlFontId).cssStack, leading = blockLeadingPt({ type: 'paragraph' }, family, t, 'rtl');
+    const t = frameTypography(frame), family = getFontById(t.defaultRtlFontId).cssStack;
+    const maxRunSizePt =
+      frame.singleLine && frame.textRuns?.length
+        ? frame.textRuns.reduce((acc, r) => Math.max(acc, r.format?.fontSizePt ?? t.bodyFontSizePt), t.bodyFontSizePt)
+        : t.bodyFontSizePt;
+    const leading = blockLeadingPt({ type: 'paragraph' }, family, maxRunSizePt > t.bodyFontSizePt ? { ...t, bodyFontSizePt: maxRunSizePt } : t, 'rtl');
     const cssBorderStyle = cssBorderStyleForPattern(frame.borderPattern);
     const textBorder = cssBorderStyle === 'none'
       ? 'border:none;'
@@ -152,8 +182,25 @@ export function renderPrintFrame(frame: StudioFrame, textHtml?: string): string 
     const textAlign = frame.textAlign === 'justify-all' ? 'justify' : frame.textAlign ?? 'start';
     const textAlignLast = frame.textAlign === 'justify-all' ? 'text-align-last:justify;' : '';
     const paragraphs = frameParagraphMarkup(frame, leading);
+    const singleLineRunsHtml =
+      frame.singleLine && frame.textRuns && frame.textRuns.length > 0
+        ? frame.textRuns
+            .map((run) => {
+              const fmt = run.format;
+              const decls: string[] = [];
+              if (fmt?.fontId) decls.push(`font-family:${escape(getFontById(fmt.fontId).cssStack)}!important`);
+              if (fmt?.fontSizePt !== undefined) decls.push(`font-size:${fmt.fontSizePt}pt`);
+              if (fmt?.bold !== undefined) decls.push(`font-weight:${fmt.bold ? 700 : 400}`);
+              if (fmt?.italic !== undefined) decls.push(`font-style:${fmt.italic ? 'italic' : 'normal'}`);
+              if (fmt?.underline !== undefined) decls.push(`text-decoration:${fmt.underline ? 'underline' : 'none'}`);
+              if (fmt?.color) decls.push(`color:${escape(fmt.color)}`);
+              const body = escape(normalizeSingleLineText(run.text));
+              return decls.length > 0 ? `<span data-print-inline-run="true" style="${decls.join(';')}">${body}</span>` : body;
+            })
+            .join('')
+        : null;
     const fallbackText = escape(frame.singleLine ? normalizeSingleLineText(frame.text) : frame.text);
-    return `<div ${attr}${frame.singleLine ? ' data-print-frame-single-line="true"' : ''} data-print-frame-font="${escape(getFontById(t.defaultRtlFontId).editorFamily)}" dir="rtl" style="${geometry}${textBorder}padding:0.5291666667mm;overflow:hidden;${textBackground}color:${escape(frame.textColor ?? '#000')};font-family:${escape(family)}!important;font-size:${t.bodyFontSizePt}pt;line-height:${leading}pt;direction:rtl;unicode-bidi:plaintext;text-align:${textAlign};${textAlignLast}white-space:pre-wrap;overflow-wrap:break-word;text-indent:0;tab-size:8;font-kerning:auto;-webkit-text-size-adjust:none;text-size-adjust:none;font-variant-ligatures:normal;font-feature-settings:normal;">${paragraphs ?? textHtml ?? fallbackText}</div>`;
+    return `<div ${attr}${frame.singleLine ? ' data-print-frame-single-line="true"' : ''} data-print-frame-font="${escape(getFontById(t.defaultRtlFontId).editorFamily)}" dir="rtl" style="${geometry}${textBorder}padding:0.5291666667mm;overflow:hidden;${textBackground}color:${escape(frame.textColor ?? '#000')};font-family:${escape(family)}!important;font-size:${t.bodyFontSizePt}pt;line-height:${leading}pt;direction:rtl;unicode-bidi:plaintext;text-align:${textAlign};${textAlignLast}white-space:pre-wrap;overflow-wrap:break-word;text-indent:0;tab-size:8;font-kerning:auto;-webkit-text-size-adjust:none;text-size-adjust:none;font-variant-ligatures:normal;font-feature-settings:normal;">${paragraphs ?? singleLineRunsHtml ?? textHtml ?? fallbackText}</div>`;
   }
   const hasExplicitNonePattern = frame.borderPattern === 'none';
   const hasExplicitPattern = frame.borderPattern !== undefined && !hasExplicitNonePattern;

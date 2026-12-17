@@ -1221,12 +1221,37 @@ export default function DocumentToolbar({
       frameLineHeightOverride = { lineHeight: null, mixedLineHeight: false };
     }
   }
+  const frameFontRaw = frameInput?.dataset.studioFrameFontFamily;
+  const frameSizeRaw = frameInput?.dataset.studioFrameFontSizePt;
+  const frameColorRaw = frameInput?.dataset.studioFrameTextColor;
+  const frameBoldRaw = frameInput?.dataset.studioFrameBold;
+  const frameItalicRaw = frameInput?.dataset.studioFrameItalic;
+  const frameUnderlineRaw = frameInput?.dataset.studioFrameUnderline;
+  const frameFontMixed = frameFontRaw === "__mixed__";
+  const frameSizeMixed = frameSizeRaw === "__mixed__";
+  const frameColorMixed = frameColorRaw === "__mixed__";
+  const frameSizeParsed = !frameSizeMixed && frameSizeRaw ? Number(frameSizeRaw) : NaN;
   const ui = storedUi && frameTarget?.owner === "frame"
     ? {
         ...storedUi,
         textAlign: frameAlign === "mixed" ? null : frameAlign && isFrameAlign(frameAlign) ? frameAlign : "start" as const,
+        ...(frameFontRaw && !frameFontMixed ? { fontFamily: frameFontRaw } : {}),
+        ...(Number.isFinite(frameSizeParsed) && frameSizeParsed > 0 ? { fontSizePt: frameSizeParsed } : {}),
+        ...(frameColorRaw !== undefined && !frameColorMixed ? { color: frameColorRaw || null } : {}),
+        ...(frameBoldRaw !== undefined ? { bold: frameBoldRaw === "true" } : {}),
+        ...(frameItalicRaw !== undefined ? { italic: frameItalicRaw === "true" } : {}),
+        ...(frameUnderlineRaw !== undefined ? { underline: frameUnderlineRaw === "true" } : {}),
         ...(frameLineHeightOverride
-          ? { lineHeight: frameLineHeightOverride.lineHeight, mixed: { ...storedUi.mixed, lineHeight: false } }
+          ? {
+              lineHeight: frameLineHeightOverride.lineHeight,
+              mixed: {
+                ...storedUi.mixed,
+                lineHeight: false,
+                fontFamily: frameFontMixed,
+                fontSize: frameSizeMixed,
+                color: frameColorMixed,
+              },
+            }
           : {}),
       }
     : storedUi;

@@ -22,6 +22,7 @@ import {
   HeadingLevel,
   LevelFormat,
   LineRuleType,
+  NumberFormat,
   PageNumber,
   PageBreak,
   PageOrientation,
@@ -37,6 +38,7 @@ import {
   TextRun,
   TextWrappingSide,
   TextWrappingType,
+  UnderlineType,
   VerticalPositionAlign,
   VerticalPositionRelativeFrom,
   WidthType,
@@ -70,6 +72,7 @@ import {
   type MasterPageSide,
 } from "./masterPages";
 import { getMasterBoxStoryText, type DocumentMasterStories } from "./linkedStories";
+import { normalizeSingleLineRuns } from "./singleLineRuns";
 
 // Matches app/layout.tsx's next/font Noto_Nastaliq_Urdu (the same family
 // the editor itself uses for RTL content via the `font-nastaliq` CSS
@@ -805,8 +808,8 @@ function buildMasterSingleLineDocxParagraph(
   dir: Direction,
   settings: DocumentStudioSettings,
 ): Paragraph {
-  const fontSizeHalfPt = ptToHalfPoints(frame.typography?.bodyFontSizePt ?? 10);
-  const color = hexToDocxColor(frame.textColor);
+  const baseFontSizePt = frame.typography?.bodyFontSizePt ?? 10;
+  const baseColor = hexToDocxColor(frame.textColor);
   const alignment =
     frame.textAlign === "left"
       ? AlignmentType.LEFT
@@ -816,23 +819,42 @@ function buildMasterSingleLineDocxParagraph(
           ? AlignmentType.BOTH
           : AlignmentType.CENTER;
   const bidirectional = (frame.dir ?? dir) === "rtl" && !isPureLatinText(frame.text.replaceAll(PAGE_NUMBER_TOKEN, "").replaceAll(TOTAL_PAGES_TOKEN, ""));
-  const font = resolveHFFont(frame.text, dir, frame.typography ?? settings.typography);
+  const baseTypo = frame.typography ?? settings.typography;
+  const fallbackFont = resolveHFFont(frame.text, dir, baseTypo);
 
-  const tokens = frame.text.split(/(\{\{PAGE\}\}|\{\{PAGES\}\})/g).filter((part) => part.length > 0);
-  const children: ParagraphChild[] = tokens.map((part) => {
-    if (part === PAGE_NUMBER_TOKEN) {
-      return new TextRun({ children: [PageNumber.CURRENT], font, size: fontSizeHalfPt, ...(color ? { color } : {}) });
+  const normalizedRuns = normalizeSingleLineRuns(frame.text, frame.textRuns);
+  const children: ParagraphChild[] = [];
+  for (const run of normalizedRuns) {
+    const fmt = run.format;
+    const runFont = fmt?.fontId
+      ? docxFontSlots(resolveEditorFontFamily(getFontById(fmt.fontId).editorFamily, dir).docxFamily)
+      : resolveHFFont(run.text, dir, baseTypo);
+    const runSize = ptToHalfPoints(fmt?.fontSizePt ?? baseFontSizePt);
+    const runColor = hexToDocxColor(fmt?.color) ?? baseColor;
+    const runStyle = {
+      font: runFont,
+      size: runSize,
+      ...(runColor ? { color: runColor } : {}),
+      ...(fmt?.bold ? { bold: true } : {}),
+      ...(fmt?.italic ? { italics: true } : {}),
+      ...(fmt?.underline ? { underline: { type: UnderlineType.SINGLE } } : {}),
+    };
+    const tokens = run.text.split(/(\{\{PAGE\}\}|\{\{PAGES\}\})/g).filter((part) => part.length > 0);
+    for (const part of tokens) {
+      if (part === PAGE_NUMBER_TOKEN) {
+        children.push(new TextRun({ children: [PageNumber.CURRENT], ...runStyle }));
+      } else if (part === TOTAL_PAGES_TOKEN) {
+        children.push(new TextRun({ children: [PageNumber.TOTAL_PAGES], ...runStyle }));
+      } else {
+        children.push(new TextRun({ text: part, ...runStyle }));
+      }
     }
-    if (part === TOTAL_PAGES_TOKEN) {
-      return new TextRun({ children: [PageNumber.TOTAL_PAGES], font, size: fontSizeHalfPt, ...(color ? { color } : {}) });
-    }
-    return new TextRun({ text: part, font, size: fontSizeHalfPt, ...(color ? { color } : {}) });
-  });
+  }
 
   return new Paragraph({
     alignment,
     bidirectional,
-    children: children.length ? children : [new TextRun({ text: "", font, size: fontSizeHalfPt })],
+    children: children.length ? children : [new TextRun({ text: "", font: fallbackFont, size: ptToHalfPoints(baseFontSizePt) })],
   });
 }
 
@@ -1005,9 +1027,24 @@ export function createDocxDocument(
                 height: mmToTwips(resolvePageDimensions(layout.size, "portrait").heightMm),
                 orientation: layout.orientation === "landscape" ? PageOrientation.LANDSCAPE : PageOrientation.PORTRAIT,
               },
-              ...(settings.page.firstPageNumber && settings.page.firstPageNumber > 1
-                ? { pageNumbers: { start: settings.page.firstPageNumber } }
-                : {}),
+              ...(() => {
+                const start = settings.page.firstPageNumber && settings.page.firstPageNumber > 1 ? settings.page.firstPageNumber : undefined;
+                const formatType =
+                  settings.page.pageNumberStyle === "roman-lower"
+                    ? NumberFormat.LOWER_ROMAN
+                    : settings.page.pageNumberStyle === "roman-upper"
+                      ? NumberFormat.UPPER_ROMAN
+                      : settings.page.pageNumberStyle
+                        ? NumberFormat.DECIMAL
+                        : undefined;
+                if (start === undefined && formatType === undefined) return {};
+                return {
+                  pageNumbers: {
+                    ...(start !== undefined ? { start } : {}),
+                    ...(formatType !== undefined ? { formatType } : {}),
+                  },
+                };
+              })(),
               margin: (() => {
                 const physical = resolvePhysicalMargins(layout.margins, dir);
                 return {

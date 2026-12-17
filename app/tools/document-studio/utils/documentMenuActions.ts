@@ -56,6 +56,8 @@ export type DocumentMenuHandlers = {
   toggleQuality: () => void;
   toggleGlossary: () => void;
   toggleSettings: () => void;
+  openDocumentPreferences?: () => void;
+  deleteMasterPage?: () => void;
   toggleFullscreen: () => void;
   setViewMode: (mode: DocumentViewMode) => void;
   setZoom: (zoom: DocumentZoom) => void;
@@ -354,6 +356,12 @@ export function dispatchDocumentMenuAction(
       return;
     case "window.settings":
       handlers.toggleSettings();
+      return;
+    case "preferences.document":
+      handlers.openDocumentPreferences?.();
+      return;
+    case "edit.deletePage":
+      handlers.deleteMasterPage?.();
       return;
     case "tools.standardize":
       handlers.standardize();
