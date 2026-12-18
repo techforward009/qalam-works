@@ -966,12 +966,10 @@ describe("Master Page Phase 2 Correction — Default Writing Frame, White Backgr
     });
     const buf = await Packer.toBuffer(docx);
     const zip = await JSZip.loadAsync(buf);
-    let xml = "";
-    for (const [name, entry] of Object.entries(zip.files)) {
-      if (name.endsWith(".xml")) xml += await entry.async("text");
-    }
-    expect(xml).toContain("پیراگراف_1");
-    expect(xml).toContain("پیراگراف_24");
+    const docXml = (await zip.file("word/document.xml")?.async("text")) ?? "";
+    const extractedText = [...docXml.matchAll(/<w:t\b[^>]*>([\s\S]*?)<\/w:t>/g)].map((m) => m[1]).join("");
+    expect(extractedText).toContain("پیراگراف_1");
+    expect(extractedText).toContain("پیراگراف_24");
   });
 
   it("MP-C07..MP-C14: domain deletion guard blocks deleting non-empty Master Multi-Line frames (Page 1, later page, overflow, locally suppressed), isolates independent frames, allows deletion once empty, and supports recreation or page-local frames", () => {

@@ -353,6 +353,204 @@ export function restoreDeletedMasterSide(
   };
 }
 
+/**
+ * Returns the active default Master Multi-Line Writing Frame for the document's
+ * current `doubleSided` structure, or `null` for legacy/imported documents (or
+ * documents whose default writing frame was intentionally deleted).
+ */
+export function getActiveDefaultMasterWritingFrame(
+  masterPages: DocumentMasterPages | null | undefined,
+  doubleSided: boolean,
+): { side: MasterPageSide; frame: MasterFrame } | null {
+  if (!masterPages) return null;
+  const sides: MasterPageSide[] = doubleSided ? ["left", "right"] : ["single"];
+  for (const side of sides) {
+    if (isMasterSideDeleted(masterPages, side)) continue;
+    const frame = masterPages[side].frames.find(
+      (f) => isDefaultMasterWritingFrameId(f.id) && isMultiLineMasterTextBox(f),
+    );
+    if (frame) return { side, frame };
+  }
+  return null;
+}
+
+/**
+ * Returns all active Multi-Line Master Text Boxes on non-deleted sides for the
+ * document's current `doubleSided` structure.
+ */
+export function getActiveMasterMultiLineFrames(
+  masterPages: DocumentMasterPages | null | undefined,
+  doubleSided: boolean,
+): Array<{ side: MasterPageSide; frame: MasterFrame }> {
+  if (!masterPages) return [];
+  const sides: MasterPageSide[] = doubleSided ? ["left", "right"] : ["single"];
+  const result: Array<{ side: MasterPageSide; frame: MasterFrame }> = [];
+  for (const side of sides) {
+    if (isMasterSideDeleted(masterPages, side)) continue;
+    for (const frame of masterPages[side].frames) {
+      if (isMultiLineMasterTextBox(frame)) result.push({ side, frame });
+    }
+  }
+  return result;
+}
+
+const DEFAULT_FRAME_MATCH_TOLERANCE_MM = 0.05;
+
+function frameMatchesGeometry(
+  a: Pick<MasterFrame, "xMm" | "yMm" | "wMm" | "hMm">,
+  b: Pick<MasterFrame, "xMm" | "yMm" | "wMm" | "hMm">,
+): boolean {
+  return (
+    Math.abs(a.xMm - b.xMm) <= DEFAULT_FRAME_MATCH_TOLERANCE_MM &&
+    Math.abs(a.yMm - b.yMm) <= DEFAULT_FRAME_MATCH_TOLERANCE_MM &&
+    Math.abs(a.wMm - b.wMm) <= DEFAULT_FRAME_MATCH_TOLERANCE_MM &&
+    Math.abs(a.hMm - b.hMm) <= DEFAULT_FRAME_MATCH_TOLERANCE_MM
+  );
+}
+
+/**
+ * Synchronizes `DocumentMasterPages` when Page Setup or physical margins change:
+ * - Updates `masterPages.mode` to match `nextSettings.page.doubleSided`.
+ * - Updates uncustomized default Master Writing Frame bounds to the new page
+ *   size / margins, while strictly preserving any manually moved/resized Master
+ *   frames and all custom user-created Master objects.
+ * - When toggling `doubleSided` on a Master-Page document that uses the default
+ *   Master Writing Frame, ensures the newly active side(s) have their default
+ *   writing frame (unless explicitly deleted) and reports story-ID migration
+ *   pairs so existing writing-frame text stays visible.
+ * - Never injects unintended Master objects into legacy documents that have no
+ *   Master Page data.
+ */
+export function syncMasterPagesWithPageSetup(
+  current: DocumentMasterPages,
+  prevSettings: DocumentStudioSettings,
+  nextSettings: DocumentStudioSettings,
+  dir: "rtl" | "ltr" = "rtl",
+): {
+  masterPages: DocumentMasterPages;
+  migratedStoryPairs: Array<{ from: string; to: string }>;
+  changed: boolean;
+} {
+  const prevDouble = prevSettings.page.doubleSided === true;
+  const nextDouble = nextSettings.page.doubleSided === true;
+  const nextMode: MasterPageMode = nextDouble ? "double-sided" : "single";
+  const migratedStoryPairs: Array<{ from: string; to: string }> = [];
+
+  if (!hasAnyMasterPageData(current)) {
+    if (current.mode === nextMode) {
+      return { masterPages: current, migratedStoryPairs, changed: false };
+    }
+    return {
+      masterPages: { ...current, mode: nextMode },
+      migratedStoryPairs,
+      changed: true,
+    };
+  }
+
+  let changed = current.mode !== nextMode;
+
+  const updateSideFrames = (side: MasterPageSide, frames: MasterFrame[]): MasterFrame[] => {
+    if (!frames.length) return frames;
+    const prevExpected = createDefaultMasterWritingFrame(side, prevSettings, dir);
+    const nextExpected = createDefaultMasterWritingFrame(side, nextSettings, dir);
+    if (frameMatchesGeometry(prevExpected, nextExpected)) return frames;
+    let sideChanged = false;
+    const updated = frames.map((frame) => {
+      if (!isDefaultMasterWritingFrameId(frame.id) || !isMultiLineMasterTextBox(frame)) return frame;
+      if (!frameMatchesGeometry(frame, prevExpected)) return frame;
+      sideChanged = true;
+      return {
+        ...frame,
+        xMm: nextExpected.xMm,
+        yMm: nextExpected.yMm,
+        wMm: nextExpected.wMm,
+        hMm: nextExpected.hMm,
+      };
+    });
+    if (sideChanged) changed = true;
+    return sideChanged ? updated : frames;
+  };
+
+  let singleFrames = updateSideFrames("single", current.single.frames);
+  let leftFrames = updateSideFrames("left", current.left.frames);
+  let rightFrames = updateSideFrames("right", current.right.frames);
+
+  const singleDefault = singleFrames.find(
+    (f) => isDefaultMasterWritingFrameId(f.id) && isMultiLineMasterTextBox(f),
+  );
+  const leftDefault = leftFrames.find(
+    (f) => isDefaultMasterWritingFrameId(f.id) && isMultiLineMasterTextBox(f),
+  );
+  const rightDefault = rightFrames.find(
+    (f) => isDefaultMasterWritingFrameId(f.id) && isMultiLineMasterTextBox(f),
+  );
+
+  // Single -> Double Sided: seed Left and Right default writing frames if this
+  // document used the default single writing frame and those sides are empty.
+  if (!prevDouble && nextDouble && singleDefault) {
+    if (leftFrames.length === 0 && !isMasterSideDeleted(current, "left")) {
+      const seededLeft = {
+        ...createDefaultMasterWritingFrame("left", nextSettings, dir),
+        ...(singleDefault.typography ? { typography: { ...singleDefault.typography } } : {}),
+        ...(singleDefault.textColor ? { textColor: singleDefault.textColor } : {}),
+        ...(singleDefault.textAlign ? { textAlign: singleDefault.textAlign } : {}),
+      };
+      leftFrames = [seededLeft];
+      changed = true;
+    }
+    if (rightFrames.length === 0 && !isMasterSideDeleted(current, "right")) {
+      const seededRight = {
+        ...createDefaultMasterWritingFrame("right", nextSettings, dir),
+        ...(singleDefault.typography ? { typography: { ...singleDefault.typography } } : {}),
+        ...(singleDefault.textColor ? { textColor: singleDefault.textColor } : {}),
+        ...(singleDefault.textAlign ? { textAlign: singleDefault.textAlign } : {}),
+      };
+      rightFrames = [seededRight];
+      changed = true;
+    }
+    migratedStoryPairs.push({
+      from: DEFAULT_MASTER_WRITING_FRAME_IDS.single,
+      to: DEFAULT_MASTER_WRITING_FRAME_IDS.left,
+    });
+  }
+
+  // Double Sided -> Single: seed Single default writing frame if empty and
+  // Double Sided had a default writing frame, preserving left/right definitions.
+  if (prevDouble && !nextDouble && (leftDefault || rightDefault)) {
+    const source = leftDefault ?? rightDefault!;
+    if (singleFrames.length === 0 && !isMasterSideDeleted(current, "single")) {
+      const seededSingle = {
+        ...createDefaultMasterWritingFrame("single", nextSettings, dir),
+        ...(source.typography ? { typography: { ...source.typography } } : {}),
+        ...(source.textColor ? { textColor: source.textColor } : {}),
+        ...(source.textAlign ? { textAlign: source.textAlign } : {}),
+      };
+      singleFrames = [seededSingle];
+      changed = true;
+    }
+    migratedStoryPairs.push({
+      from: source.id,
+      to: DEFAULT_MASTER_WRITING_FRAME_IDS.single,
+    });
+  }
+
+  if (!changed) {
+    return { masterPages: current, migratedStoryPairs, changed: false };
+  }
+
+  return {
+    masterPages: {
+      ...current,
+      mode: nextMode,
+      single: singleFrames === current.single.frames ? current.single : { frames: singleFrames },
+      left: leftFrames === current.left.frames ? current.left : { frames: leftFrames },
+      right: rightFrames === current.right.frames ? current.right : { frames: rightFrames },
+    },
+    migratedStoryPairs,
+    changed: true,
+  };
+}
+
 // ---------------------------------------------------------------------------
 // Authoritative Single-Line vs Multi-Line Editing Guards
 // ---------------------------------------------------------------------------

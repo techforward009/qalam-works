@@ -72,7 +72,14 @@ import {
   type MasterPageSide,
 } from "./masterPages";
 import { getMasterBoxStoryText, type DocumentMasterStories } from "./linkedStories";
-import { normalizeSingleLineRuns } from "./singleLineRuns";
+import {
+  effectiveCompressedFontSizePt,
+  normalizeSingleLineRuns,
+  resolveSingleLineLatinFactor,
+  shouldCompressPageNumberField,
+  splitLatinCompressionSegments,
+} from "./singleLineRuns";
+import type { PageNumberScript } from "./masterPages";
 
 // Matches app/layout.tsx's next/font Noto_Nastaliq_Urdu (the same family
 // the editor itself uses for RTL content via the `font-nastaliq` CSS
@@ -109,6 +116,61 @@ function wordLineSpacing(lineHeight: number) {
 
 function docxFontSlots(family: string) {
   return { ascii: family, hAnsi: family, cs: family, eastAsia: family };
+}
+
+/**
+ * Converts an authored point size to WordprocessingML half-points (`w:sz` / `w:szCs`),
+ * applying Qalam Page's `TypographicPreferences.reduceLatinFontsize` factor when
+ * `compressed` is true. OOXML `ST_HpsMeasure` only supports integer half-points
+ * (`0.5pt` increments), so `ptToHalfPoints` rounds to the nearest valid half-point
+ * (max quantization delta <= 0.25pt; minimum floor 1pt = 2 half-points).
+ */
+function docxHalfPointsForRun(
+  authoredPt: number,
+  latinFactor: number,
+  compressed: boolean,
+): number {
+  const effectivePt = effectiveCompressedFontSizePt(authoredPt, latinFactor, compressed);
+  return Math.max(2, ptToHalfPoints(effectivePt));
+}
+
+function buildDocxCompressedTextRuns(
+  text: string,
+  options: {
+    authoredPt: number;
+    latinFactor: number;
+    dir: Direction;
+    typography: DocumentStudioSettings["typography"];
+    explicitFontFamily?: string;
+    color?: string;
+    bold?: boolean;
+    italics?: boolean;
+    underline?: boolean;
+  },
+): TextRun[] {
+  const { authoredPt, latinFactor, dir, typography, explicitFontFamily, color, bold, italics, underline } = options;
+  const segments = latinFactor < 1 ? splitLatinCompressionSegments(text) : [{ text, isLatin: false }];
+  return segments
+    .filter((seg) => seg.text.length > 0)
+    .map((seg) => {
+      const segSize = docxHalfPointsForRun(authoredPt, latinFactor, seg.isLatin);
+      const family =
+        explicitFontFamily ??
+        (seg.isLatin
+          ? resolveEditorFontFamily(getFontById(typography.defaultLtrFontId).editorFamily, "ltr").docxFamily
+          : resolveHFFont(seg.text, dir, typography));
+      return new TextRun({
+        text: seg.text,
+        ...(dir === "rtl" && !seg.isLatin ? { rightToLeft: true } : {}),
+        font: docxFontSlots(family),
+        size: segSize,
+        sizeComplexScript: segSize,
+        ...(color ? { color } : {}),
+        ...(bold ? { bold: true, boldComplexScript: true } : {}),
+        ...(italics ? { italics: true, italicsComplexScript: true } : {}),
+        ...(underline ? { underline: { type: UnderlineType.SINGLE } } : {}),
+      });
+    });
 }
 
 // Batch 16A — resolves a body PARAGRAPH's spacing/indent following
@@ -452,7 +514,9 @@ function convertInline(
     const href = linkMark?.attrs?.href;
     const styleMark = node.marks?.find((m) => m.type === "textStyle");
     const sizePt = resolveFontSizePt(styleMark?.attrs?.fontSize);
+    const authoredPt = overrides?.size != null ? overrides.size / 2 : (sizePt ?? blockDefaults?.fontSizePt ?? typography.bodyFontSizePt);
     const size = overrides?.size ?? (sizePt != null ? ptToHalfPoints(sizePt) : defaultSizeHalfPoints);
+    const latinFactor = resolveSingleLineLatinFactor(typography.preferences, dir);
     const runColor = hexToDocxColor(styleMark?.attrs?.color);
     const highlightMark = node.marks?.find((m) => m.type === "highlight");
     const highlightFill = hexToDocxColor(highlightMark?.attrs?.color);
@@ -464,22 +528,34 @@ function convertInline(
     // bidi control characters are inserted.
     const segments = segmentLine(node.text, dir);
     const pieces = segments.length > 0 ? segments : [{ text: node.text, dir }];
-    const runChildren: TextRun[] = pieces.filter((piece) => piece.text.length > 0).map((piece) => {
+    const runChildren: TextRun[] = [];
+    for (const piece of pieces) {
+      if (!piece.text.length) continue;
       const choice = exportFamilyForSegment(explicitFont, piece.dir, dir);
-      return new TextRun({
-      text: piece.text,
-      ...(piece.dir === "rtl" ? { rightToLeft: true } : {}),
-      ...(bold ? { bold: true, boldComplexScript: true } : {}),
-      ...(italics ? { italics: true, italicsComplexScript: true } : {}),
-      underline: underline ? {} : undefined,
-      ...(typeof href === "string" && href.trim().length > 0 ? { style: "Hyperlink" } : {}),
-      font: docxFontSlots(resolveEffectiveFontFamily(choice.family, choice.fontDir, typography).docxFamily),
-      size,
-      sizeComplexScript: size,
-      color: runColor,
-      shading,
-    });
-    });
+      const subSegments = latinFactor < 1
+        ? splitLatinCompressionSegments(piece.text)
+        : [{ text: piece.text, isLatin: false }];
+      for (const sub of subSegments) {
+        if (!sub.text.length) continue;
+        const subSize = latinFactor < 1
+          ? docxHalfPointsForRun(authoredPt, latinFactor, sub.isLatin)
+          : size;
+        const subFontDir: Direction = sub.isLatin && !explicitFont ? "ltr" : choice.fontDir;
+        runChildren.push(new TextRun({
+          text: sub.text,
+          ...(piece.dir === "rtl" && !sub.isLatin ? { rightToLeft: true } : {}),
+          ...(bold ? { bold: true, boldComplexScript: true } : {}),
+          ...(italics ? { italics: true, italicsComplexScript: true } : {}),
+          underline: underline ? {} : undefined,
+          ...(typeof href === "string" && href.trim().length > 0 ? { style: "Hyperlink" } : {}),
+          font: docxFontSlots(resolveEffectiveFontFamily(choice.family, subFontDir, typography).docxFamily),
+          size: subSize,
+          sizeComplexScript: subSize,
+          color: runColor,
+          shading,
+        }));
+      }
+    }
 
     if (typeof href === "string" && href.trim().length > 0) {
       runs.push(
@@ -762,23 +838,36 @@ function buildDocxFooterParagraph(settings: DocumentStudioSettings, dir: Directi
   const hasText = footerText.trim().length > 0;
   const hasNumbers = pageNumbers !== "none";
   const font = resolveHFFont(footerText || "x", dir, settings.typography);
-  const SZ = 18;
+  const HF_PT = 9;
+  const SZ = ptToHalfPoints(HF_PT);
+  const latinFactor = resolveSingleLineLatinFactor(settings.typography.preferences, dir);
+  const compressPageField = settings.page.pageNumberStyle !== "urdu";
+  const pageFieldSize = docxHalfPointsForRun(HF_PT, latinFactor, compressPageField);
 
   if (!hasText && !hasNumbers) {
-    return new Paragraph({ children: [new TextRun({ text: "", font, size: SZ })] });
+    return new Paragraph({ children: [new TextRun({ text: "", font, size: SZ, sizeComplexScript: SZ })] });
   }
+  const footerRuns = hasText
+    ? buildDocxCompressedTextRuns(footerText, {
+        authoredPt: HF_PT,
+        latinFactor,
+        dir,
+        typography: settings.typography,
+      })
+    : [];
   if (hasText && !hasNumbers) {
     return new Paragraph({
       alignment: AlignmentType.CENTER,
       bidirectional: !isPureLatinText(footerText) && dir === "rtl",
-      children: [new TextRun({ text: footerText, font, size: SZ })],
+      children: footerRuns,
     });
   }
   // Footers with page numbers use tab layout: text at start side, number at end side.
+  const pageRunFont = docxFontSlots(resolveHFFont(compressPageField ? "1" : "۱", dir, settings.typography));
   const pageRun =
     pageNumbers === "current"
-      ? new TextRun({ children: [PageNumber.CURRENT], font, size: SZ })
-      : new TextRun({ children: [PageNumber.CURRENT, " / ", PageNumber.TOTAL_PAGES], font, size: SZ });
+      ? new TextRun({ children: [PageNumber.CURRENT], font: pageRunFont, size: pageFieldSize, sizeComplexScript: pageFieldSize })
+      : new TextRun({ children: [PageNumber.CURRENT, " / ", PageNumber.TOTAL_PAGES], font: pageRunFont, size: pageFieldSize, sizeComplexScript: pageFieldSize });
 
   if (!hasText) {
     return new Paragraph({
@@ -791,8 +880,8 @@ function buildDocxFooterParagraph(settings: DocumentStudioSettings, dir: Directi
     bidirectional: !isPureLatinText(footerText) && dir === "rtl",
     tabStops: [{ type: TabStopType.RIGHT, position: TabStopPosition.MAX }],
     children: [
-      new TextRun({ text: footerText, font, size: SZ }),
-      new TextRun({ text: "\t", font, size: SZ }),
+      ...footerRuns,
+      new TextRun({ text: "\t", font, size: SZ, sizeComplexScript: SZ }),
       pageRun,
     ],
   });
@@ -807,7 +896,9 @@ function buildMasterSingleLineDocxParagraph(
   frame: MasterFrame,
   dir: Direction,
   settings: DocumentStudioSettings,
+  defaultNumberScript: PageNumberScript = dir === "rtl" ? "urdu" : "english",
 ): Paragraph {
+  const frameDir: Direction = frame.dir ?? dir;
   const baseFontSizePt = frame.typography?.bodyFontSizePt ?? 10;
   const baseColor = hexToDocxColor(frame.textColor);
   const alignment =
@@ -818,35 +909,72 @@ function buildMasterSingleLineDocxParagraph(
         : frame.textAlign === "justify" || frame.textAlign === "justify-all"
           ? AlignmentType.BOTH
           : AlignmentType.CENTER;
-  const bidirectional = (frame.dir ?? dir) === "rtl" && !isPureLatinText(frame.text.replaceAll(PAGE_NUMBER_TOKEN, "").replaceAll(TOTAL_PAGES_TOKEN, ""));
+  const bidirectional = frameDir === "rtl" && !isPureLatinText(frame.text.replaceAll(PAGE_NUMBER_TOKEN, "").replaceAll(TOTAL_PAGES_TOKEN, ""));
   const baseTypo = frame.typography ?? settings.typography;
-  const fallbackFont = resolveHFFont(frame.text, dir, baseTypo);
+  const effectivePrefs = frame.typography?.preferences ?? settings.typography.preferences;
+  const latinFactor = resolveSingleLineLatinFactor(effectivePrefs, frameDir);
+  const compressPageField = shouldCompressPageNumberField(
+    settings.page.pageNumberStyle,
+    frame.pageNumberScript,
+    defaultNumberScript,
+  );
+  const fallbackFont = docxFontSlots(resolveHFFont(frame.text, frameDir, baseTypo));
 
   const normalizedRuns = normalizeSingleLineRuns(frame.text, frame.textRuns);
   const children: ParagraphChild[] = [];
   for (const run of normalizedRuns) {
     const fmt = run.format;
-    const runFont = fmt?.fontId
-      ? docxFontSlots(resolveEditorFontFamily(getFontById(fmt.fontId).editorFamily, dir).docxFamily)
-      : resolveHFFont(run.text, dir, baseTypo);
-    const runSize = ptToHalfPoints(fmt?.fontSizePt ?? baseFontSizePt);
+    const explicitRunFontFamily = fmt?.fontId
+      ? resolveEditorFontFamily(getFontById(fmt.fontId).editorFamily, frameDir).docxFamily
+      : undefined;
+    const authoredPt = fmt?.fontSizePt ?? baseFontSizePt;
     const runColor = hexToDocxColor(fmt?.color) ?? baseColor;
-    const runStyle = {
-      font: runFont,
-      size: runSize,
+    const fieldSize = docxHalfPointsForRun(authoredPt, latinFactor, compressPageField);
+    const fieldFont = docxFontSlots(
+      explicitRunFontFamily ?? resolveHFFont(compressPageField ? "1" : "۱", frameDir, baseTypo),
+    );
+    const sharedDecor = {
       ...(runColor ? { color: runColor } : {}),
-      ...(fmt?.bold ? { bold: true } : {}),
-      ...(fmt?.italic ? { italics: true } : {}),
+      ...(fmt?.bold ? { bold: true, boldComplexScript: true } : {}),
+      ...(fmt?.italic ? { italics: true, italicsComplexScript: true } : {}),
       ...(fmt?.underline ? { underline: { type: UnderlineType.SINGLE } } : {}),
     };
     const tokens = run.text.split(/(\{\{PAGE\}\}|\{\{PAGES\}\})/g).filter((part) => part.length > 0);
     for (const part of tokens) {
       if (part === PAGE_NUMBER_TOKEN) {
-        children.push(new TextRun({ children: [PageNumber.CURRENT], ...runStyle }));
+        children.push(
+          new TextRun({
+            children: [PageNumber.CURRENT],
+            font: fieldFont,
+            size: fieldSize,
+            sizeComplexScript: fieldSize,
+            ...sharedDecor,
+          }),
+        );
       } else if (part === TOTAL_PAGES_TOKEN) {
-        children.push(new TextRun({ children: [PageNumber.TOTAL_PAGES], ...runStyle }));
+        children.push(
+          new TextRun({
+            children: [PageNumber.TOTAL_PAGES],
+            font: fieldFont,
+            size: fieldSize,
+            sizeComplexScript: fieldSize,
+            ...sharedDecor,
+          }),
+        );
       } else {
-        children.push(new TextRun({ text: part, ...runStyle }));
+        children.push(
+          ...buildDocxCompressedTextRuns(part, {
+            authoredPt,
+            latinFactor,
+            dir: frameDir,
+            typography: baseTypo,
+            explicitFontFamily: explicitRunFontFamily,
+            color: runColor,
+            bold: fmt?.bold,
+            italics: fmt?.italic,
+            underline: fmt?.underline,
+          }),
+        );
       }
     }
   }
@@ -854,7 +982,9 @@ function buildMasterSingleLineDocxParagraph(
   return new Paragraph({
     alignment,
     bidirectional,
-    children: children.length ? children : [new TextRun({ text: "", font: fallbackFont, size: ptToHalfPoints(baseFontSizePt) })],
+    children: children.length
+      ? children
+      : [new TextRun({ text: "", font: fallbackFont, size: ptToHalfPoints(baseFontSizePt), sizeComplexScript: ptToHalfPoints(baseFontSizePt) })],
   });
 }
 
@@ -873,7 +1003,9 @@ function masterZoneParagraphs(
       return zone === "header" ? frame.yMm < midYmm : frame.yMm >= midYmm;
     })
     .sort((a, b) => a.yMm - b.yMm || a.xMm - b.xMm);
-  return matches.map((frame) => buildMasterSingleLineDocxParagraph(frame, dir, settings));
+  return matches.map((frame) =>
+    buildMasterSingleLineDocxParagraph(frame, dir, settings, masterPages.defaultNumberScript),
+  );
 }
 
 export function createDocxDocument(
@@ -915,40 +1047,57 @@ export function createDocxDocument(
       for (const frame of masterPages[side].frames) {
         if (!isMultiLineMasterTextBox(frame) || emittedFrameIds.has(frame.id)) continue;
         emittedFrameIds.add(frame.id);
+        const story = masterStories.masterBoxStories[frame.id];
         const storyText = getMasterBoxStoryText(masterStories, frame.id);
         if (!storyText.length) continue;
         const frameDir: Direction = frame.dir ?? dir;
-        const frameTypo = frame.typography ?? settings.typography;
-        const fontSizeHalfPt = ptToHalfPoints(frameTypo.bodyFontSizePt ?? 12);
-        const color = hexToDocxColor(frame.textColor);
-        const alignment =
-          frame.textAlign === "left"
+        const frameTypo = frame.typography ?? story?.typography ?? settings.typography;
+        const authoredPt = frameTypo.bodyFontSizePt ?? 12;
+        const fontSizeHalfPt = ptToHalfPoints(authoredPt);
+        const effectivePrefs = frame.typography?.preferences ?? story?.typography?.preferences ?? settings.typography.preferences;
+        const latinFactor = resolveSingleLineLatinFactor(effectivePrefs, frameDir);
+        const color = hexToDocxColor(frame.textColor ?? story?.textColor);
+        const mapAlign = (value?: string) =>
+          value === "left"
             ? AlignmentType.LEFT
-            : frame.textAlign === "center"
+            : value === "center"
               ? AlignmentType.CENTER
-              : frame.textAlign === "justify" || frame.textAlign === "justify-all"
+              : value === "justify" || value === "justify-all"
                 ? AlignmentType.BOTH
-                : frameDir === "rtl"
+                : value === "right"
                   ? AlignmentType.RIGHT
-                  : AlignmentType.LEFT;
+                  : frameDir === "rtl"
+                    ? AlignmentType.RIGHT
+                    : AlignmentType.LEFT;
         const lines = storyText.split("\n");
-        for (const line of lines) {
-          const font = resolveHFFont(line, frameDir, frameTypo);
+        lines.forEach((line, lineIndex) => {
+          const paraAlign = story?.paragraphs[lineIndex]?.align ?? frame.textAlign;
+          const alignment = mapAlign(paraAlign);
+          const lineRuns = line.length > 0
+            ? buildDocxCompressedTextRuns(line, {
+                authoredPt,
+                latinFactor,
+                dir: frameDir,
+                typography: frameTypo,
+                color,
+              })
+            : [
+                new TextRun({
+                  text: "",
+                  font: docxFontSlots(resolveHFFont("", frameDir, frameTypo)),
+                  size: fontSizeHalfPt,
+                  sizeComplexScript: fontSizeHalfPt,
+                  ...(color ? { color } : {}),
+                }),
+              ];
           chunks[chunks.length - 1].children.push(
             new Paragraph({
               alignment,
               bidirectional: frameDir === "rtl" && !isPureLatinText(line),
-              children: [
-                new TextRun({
-                  text: line,
-                  font,
-                  size: fontSizeHalfPt,
-                  ...(color ? { color } : {}),
-                }),
-              ],
+              children: lineRuns,
             }),
           );
-        }
+        });
       }
     }
   }
@@ -1060,36 +1209,32 @@ export function createDocxDocument(
         headers: useMasterHeaderFooter
           ? masterHeaders
           : settings.headerFooter.headerEnabled
-          ? {
-              default: new Header({
-                children: [
-                  new Paragraph({
-                    alignment: AlignmentType.CENTER,
-                    bidirectional: !isPureLatinText(
-                      settings.headerFooter.headerMode === "custom" && settings.headerFooter.headerText
-                        ? settings.headerFooter.headerText
-                        : title
-                    ) && dir === "rtl",
-                    children: [
-                      new TextRun({
-                        text:
-                          settings.headerFooter.headerMode === "custom" && settings.headerFooter.headerText
-                            ? settings.headerFooter.headerText
-                            : title,
-                        font: resolveHFFont(
-                          settings.headerFooter.headerMode === "custom" && settings.headerFooter.headerText
-                            ? settings.headerFooter.headerText
-                            : title,
-                          dir,
-                          settings.typography
-                        ),
-                        size: 18,
-                      }),
-                    ],
-                  }),
-                ],
-              }),
-            }
+          ? (() => {
+              const headerText =
+                settings.headerFooter.headerMode === "custom" && settings.headerFooter.headerText
+                  ? settings.headerFooter.headerText
+                  : title;
+              const headerLatinFactor = resolveSingleLineLatinFactor(settings.typography.preferences, dir);
+              const headerRuns = headerText.length > 0
+                ? buildDocxCompressedTextRuns(headerText, {
+                    authoredPt: 9,
+                    latinFactor: headerLatinFactor,
+                    dir,
+                    typography: settings.typography,
+                  })
+                : [new TextRun({ text: "", font: docxFontSlots(resolveHFFont("", dir, settings.typography)), size: 18, sizeComplexScript: 18 })];
+              return {
+                default: new Header({
+                  children: [
+                    new Paragraph({
+                      alignment: AlignmentType.CENTER,
+                      bidirectional: !isPureLatinText(headerText) && dir === "rtl",
+                      children: headerRuns,
+                    }),
+                  ],
+                }),
+              };
+            })()
           : undefined,
         footers: useMasterHeaderFooter
           ? masterFooters

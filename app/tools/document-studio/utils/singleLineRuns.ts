@@ -1,7 +1,9 @@
 import { STUDIO_FONTS, type FontId } from "./fontRegistry";
 import { normalizeSafeHex } from "./studioColors";
 import { normalizeSingleLineText } from "./singleLineFrame";
-import { PAGE_NUMBER_TOKEN, TOTAL_PAGES_TOKEN } from "./masterPages";
+import { PAGE_NUMBER_TOKEN, TOTAL_PAGES_TOKEN, type PageNumberScript } from "./masterPages";
+import type { PageNumberStyle } from "./documentSettings";
+import { parseTypographicPreferences, type TypographicPreferences } from "./typographicPreferences";
 
 export const MASTER_PAGE_NUMBER_PLACEHOLDER = "#";
 
@@ -44,6 +46,123 @@ export interface SingleLineVisualRun {
   format?: FrameCharacterFormat;
   isPageField: boolean;
   isTotalPagesField: boolean;
+}
+
+export interface SingleLineExpandedVisualRun extends SingleLineVisualRun {
+  isLatinCompressed: boolean;
+}
+
+/**
+ * Resolves Qalam Page's existing Latin/ASCII-digit typographic font-size
+ * compression factor (`TypographicPreferences.reduceLatinFontsize`, default 18%
+ * -> 0.82 in RTL; 1.0 in LTR or when disabled/legacy).
+ */
+export function resolveSingleLineLatinFactor(
+  preferences?: TypographicPreferences,
+  dir: "rtl" | "ltr" = "rtl",
+): number {
+  if (dir === "ltr") return 1;
+  const parsed = parseTypographicPreferences(preferences);
+  if (parsed.reduceLatinFontsize <= 0) return 1;
+  return Number((1 - parsed.reduceLatinFontsize / 100).toFixed(4));
+}
+
+/**
+ * Page-number fields using Latin/ASCII digits (`1 2 3`, `i ii iii`, `I II III`)
+ * receive the same default Latin font-size compression as ordinary English text.
+ * Urdu numeral page numbers (`۱ ۲ ۳`) are Arabic/Urdu script and are never compressed.
+ */
+export function shouldCompressPageNumberField(
+  pageNumberStyle: PageNumberStyle | undefined,
+  frameScript: PageNumberScript | undefined,
+  defaultScript: PageNumberScript = "urdu",
+): boolean {
+  const effectiveStyle: PageNumberStyle =
+    pageNumberStyle ?? ((frameScript ?? defaultScript) === "urdu" ? "urdu" : "decimal");
+  return effectiveStyle !== "urdu";
+}
+
+/**
+ * Splits a Single-Line text run into Latin/ASCII-digit vs Urdu/Arabic segments,
+ * reusing the exact script rule from `typographicPaint.ts` & `LatinScriptRuns.ts`:
+ * - Latin letter runs (plus Latin-continuation punctuation/digits, stopping at Arabic)
+ * - Standalone ASCII digits `[0-9]+`
+ * Never matches Arabic/Urdu letters or Urdu digits (`۰-۹`).
+ */
+export function splitLatinCompressionSegments(
+  text: string,
+): Array<{ text: string; isLatin: boolean }> {
+  if (!text) return [];
+  const latin = new Array<boolean>(text.length).fill(false);
+  for (let i = 0; i < text.length; i += 1) {
+    if (/\p{Script=Latin}/u.test(text[i])) {
+      latin[i] = true;
+      for (
+        let j = i + 1;
+        j < text.length &&
+        /[\p{Script=Latin}\p{N}\s.,:;!?'"()/_+%=@#&-]/u.test(text[j]) &&
+        !/\p{Script_Extensions=Arabic}/u.test(text[j]);
+        j += 1
+      ) {
+        latin[j] = true;
+      }
+    }
+  }
+  for (let i = 0; i < text.length; i += 1) {
+    if (/[0-9]/.test(text[i])) latin[i] = true;
+  }
+  // Keep trailing whitespace before Urdu/Arabic outside the compressed Latin span.
+  for (let i = text.length - 1; i >= 0; i -= 1) {
+    if (latin[i] && /\s/.test(text[i]) && (i === text.length - 1 || !latin[i + 1])) {
+      latin[i] = false;
+    }
+  }
+  const out: Array<{ text: string; isLatin: boolean }> = [];
+  let start = 0;
+  for (let i = 1; i <= text.length; i += 1) {
+    if (i === text.length || latin[i] !== latin[start]) {
+      out.push({ text: text.slice(start, i), isLatin: latin[start] });
+      start = i;
+    }
+  }
+  return out;
+}
+
+export function effectiveCompressedFontSizePt(
+  authoredPt: number,
+  latinFactor: number,
+  compressed: boolean,
+): number {
+  if (!compressed || !(latinFactor > 0 && latinFactor < 1)) return authoredPt;
+  return Number((authoredPt * latinFactor).toFixed(4));
+}
+
+export function expandVisualRunsWithLatinCompression(
+  runs: readonly SingleLineVisualRun[],
+  options: { latinFactor: number; compressPageField: boolean },
+): SingleLineExpandedVisualRun[] {
+  const active = options.latinFactor > 0 && options.latinFactor < 1;
+  const expanded: SingleLineExpandedVisualRun[] = [];
+  for (const run of runs) {
+    if (!active) {
+      expanded.push({ ...run, isLatinCompressed: false });
+      continue;
+    }
+    if (run.isPageField || run.isTotalPagesField) {
+      expanded.push({ ...run, isLatinCompressed: options.compressPageField });
+      continue;
+    }
+    for (const seg of splitLatinCompressionSegments(run.text)) {
+      expanded.push({
+        text: seg.text,
+        format: run.format,
+        isPageField: false,
+        isTotalPagesField: false,
+        isLatinCompressed: seg.isLatin,
+      });
+    }
+  }
+  return expanded;
 }
 
 export interface SingleLineSelectionFormatSummary {

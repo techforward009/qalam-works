@@ -178,7 +178,9 @@ describe("InPage 2009 Page Number Compatibility, Inline Formatting & Master UI (
     expect(masterVisible.textContent).toBe("صفحہ #");
     const fieldSpan = masterVisible.querySelector<HTMLElement>("[data-studio-page-number-field='true']")!;
     expect(fieldSpan.textContent).toBe("#");
-    expect(fieldSpan.style.fontSize).toBe("18pt");
+    expect(fieldSpan.getAttribute("data-studio-run-font-size-pt")).toBe("18");
+    expect(fieldSpan.getAttribute("data-studio-typographic-latin")).toBe("true");
+    expect(fieldSpan.style.fontSize).toBe("14.76pt");
     expect(fieldSpan.style.fontWeight).toBe("700");
 
     const input = document.querySelector<HTMLTextAreaElement>("textarea[data-studio-text-single-line='true']")!;
@@ -449,8 +451,9 @@ describe("InPage 2009 Page Number Compatibility, Inline Formatting & Master UI (
     expect(headerXml).not.toContain("{{PAGE}}");
     expect(headerXml).not.toContain(">#[<");
     expect(headerXml).not.toContain(">#<");
-    // 18pt = 36 half-points, 12pt = 24 half-points, color CC0000, bold + italic
-    expect(headerXml).toContain('w:val="36"');
+    // Roman-lower page number under default 18% Latin compression: 18pt × 0.82 = 14.76pt → 30 half-points (15pt);
+    // surrounding Urdu label "صفحہ " stays uncompressed 12pt = 24 half-points; color CC0000, bold + italic preserved.
+    expect(headerXml).toContain('w:val="30"');
     expect(headerXml).toContain('w:val="24"');
     expect(headerXml).toContain('w:val="CC0000"');
     expect(headerXml).toContain("<w:b");

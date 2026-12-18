@@ -26,7 +26,9 @@ import {
   type MasterPageSide,
 } from "./masterPages";
 import type { PageNumberStyle } from "./documentSettings";
-import { getMasterBoxStoryText, type DocumentMasterStories } from "./linkedStories";
+import type { TypographicPreferences } from "./typographicPreferences";
+import { getMasterBoxStoryText, type DocumentMasterStories, type LinkedStory } from "./linkedStories";
+import type { ParagraphAlign } from "./paragraphAlign";
 import { resolvePageRenderStack, type DocumentPageOverrides } from "./pageStacking";
 
 const PT_PER_MM = 72 / 25.4;
@@ -475,6 +477,41 @@ export function computeDerivedMasterFlowPages(options: {
   return Math.min(maxPages, required);
 }
 
+/** Returns the 0-based paragraph index containing `offset` inside `fullText`. */
+export function paragraphIndexAtOffset(fullText: string, offset: number): number {
+  const clamped = Math.max(0, Math.min(offset, fullText.length));
+  let count = 0;
+  for (let i = 0; i < clamped; i += 1) {
+    if (fullText[i] === "\n") count += 1;
+  }
+  return count;
+}
+
+/**
+ * Extracts the per-paragraph alignments for a page's `slice` from the shared
+ * `LinkedStory.paragraphs`, returning `undefined` if no paragraph in the slice
+ * carries an explicit alignment override (so frame-level `textAlign` applies).
+ */
+export function sliceParagraphAlignsForPage(
+  story: Pick<LinkedStory, "paragraphs"> | undefined,
+  fullText: string,
+  slice: Pick<MasterBoxSlice, "startOffset" | "text">,
+  fallbackAlign?: ParagraphAlign,
+): ParagraphAlign[] | undefined {
+  if (!story || !story.paragraphs.some((p) => p.align !== undefined)) return undefined;
+  const startPara = paragraphIndexAtOffset(fullText, slice.startOffset);
+  const lineCount = slice.text.split("\n").length;
+  const fallback: ParagraphAlign = fallbackAlign ?? "right";
+  const result: ParagraphAlign[] = [];
+  let hasAny = false;
+  for (let i = 0; i < lineCount; i += 1) {
+    const explicit = story.paragraphs[startPara + i]?.align;
+    if (explicit !== undefined) hasAny = true;
+    result.push(explicit ?? fallback);
+  }
+  return hasAny ? result : undefined;
+}
+
 /**
  * Materializes resolved Master Objects + normal frames into concrete per-page
  * `StudioFrame[]` in unified stacking order for Browser Print and Server PDF export.
@@ -492,6 +529,7 @@ export function materializeDocumentFramesForPages(options: {
   totalPages: number;
   firstPageNumber?: number;
   pageNumberStyle?: PageNumberStyle;
+  typographicPreferences?: TypographicPreferences;
 }): StudioFrame[] {
   const totalPages = Math.max(1, Math.floor(options.totalPages) || 1);
   const sides: MasterPageSide[] = options.doubleSided ? ["left", "right"] : ["single"];
@@ -535,6 +573,9 @@ export function materializeDocumentFramesForPages(options: {
       const mf = item.frame;
       let resolvedText = mf.text;
       let resolvedRuns = mf.textRuns;
+      let resolvedParagraphAligns = mf.paragraphAligns;
+      let resolvedTypography = mf.typography;
+      let resolvedTextColor = mf.textColor;
       if (isSingleLineMasterTextBox(mf)) {
         const resolved = resolveMasterSingleLineResolvedRuns(mf, {
           physicalPage: page,
@@ -545,15 +586,42 @@ export function materializeDocumentFramesForPages(options: {
         });
         resolvedText = resolved.text;
         resolvedRuns = resolved.textRuns;
+        if (options.typographicPreferences) {
+          const baseTypo = resolvedTypography ?? {
+            ...defaultDocumentSettings().typography,
+            defaultRtlFontId: "jameel-noori-nastaleeq" as const,
+          };
+          if (!baseTypo.preferences) {
+            resolvedTypography = { ...baseTypo, preferences: options.typographicPreferences };
+          }
+        }
       } else if (isMultiLineMasterTextBox(mf)) {
-        resolvedText = distributions.get(mf.id)?.slicesByPage[page]?.text ?? "";
+        const slice = distributions.get(mf.id)?.slicesByPage[page];
+        resolvedText = slice?.text ?? "";
         resolvedRuns = undefined;
+        const story = options.masterStories.masterBoxStories[mf.id];
+        if (story) {
+          const fullText = getMasterBoxStoryText(options.masterStories, mf.id);
+          if (slice) {
+            resolvedParagraphAligns = sliceParagraphAlignsForPage(
+              story,
+              fullText,
+              slice,
+              mf.textAlign ?? (mf.dir === "ltr" ? "left" : "right"),
+            );
+          }
+          if (!resolvedTypography && story.typography) resolvedTypography = story.typography;
+          if (!resolvedTextColor && story.textColor) resolvedTextColor = story.textColor;
+        }
       }
       output.push({
         ...mf,
         id: `__master_p${page}_${mf.id}`,
         page,
         text: resolvedText,
+        ...(resolvedTypography ? { typography: resolvedTypography } : {}),
+        ...(resolvedTextColor ? { textColor: resolvedTextColor } : {}),
+        ...(resolvedParagraphAligns ? { paragraphAligns: resolvedParagraphAligns } : { paragraphAligns: undefined }),
         ...(resolvedRuns ? { textRuns: resolvedRuns } : { textRuns: undefined }),
         // Master boxes in Phase 1 are overlays/containers and must not alter normal Run Around.
         runAround: false,

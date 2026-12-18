@@ -21,11 +21,15 @@ import {
   applySingleLineDisplayEdit,
   applySingleLineSelectionFormat,
   buildSingleLineDisplayModel,
+  effectiveCompressedFontSizePt,
+  expandVisualRunsWithLatinCompression,
   insertPageNumberTokenInSingleLine,
   readSingleLineSelectionFormat,
+  resolveSingleLineLatinFactor,
   type FrameTextRun,
-  type SingleLineVisualRun,
+  type SingleLineExpandedVisualRun,
 } from "../utils/singleLineRuns";
+import type { TypographicPreferences } from "../utils/typographicPreferences";
 
 export { normalizeSingleLineText };
 
@@ -51,10 +55,14 @@ function ParagraphColumn({ parts, aligns, textAlign }: { parts: string[]; aligns
 
 function SingleLineRunsView({
   runs,
+  baseSizePt,
+  latinFactor = 1,
   invertColor = false,
   trailingZws = false,
 }: {
-  runs: readonly SingleLineVisualRun[];
+  runs: readonly SingleLineExpandedVisualRun[];
+  baseSizePt: number;
+  latinFactor?: number;
   invertColor?: boolean;
   trailingZws?: boolean;
 }) {
@@ -65,9 +73,12 @@ function SingleLineRunsView({
     <>
       {runs.map((run, index) => {
         const fmt = run.format;
+        const authoredPt = fmt?.fontSizePt ?? baseSizePt;
+        const compressed = run.isLatinCompressed && latinFactor > 0 && latinFactor < 1;
+        const effectivePt = effectiveCompressedFontSizePt(authoredPt, latinFactor, compressed);
         const runStyle: CSSProperties = {
           ...(fmt?.fontId ? { fontFamily: editorFontFamilyStack(fmt.fontId) } : {}),
-          ...(fmt?.fontSizePt !== undefined ? { fontSize: `${fmt.fontSizePt}pt` } : {}),
+          ...(fmt?.fontSizePt !== undefined || compressed ? { fontSize: `${effectivePt}pt` } : {}),
           ...(fmt?.bold !== undefined ? { fontWeight: fmt.bold ? 700 : 400 } : {}),
           ...(fmt?.italic !== undefined ? { fontStyle: fmt.italic ? "italic" : "normal" } : {}),
           ...(fmt?.underline !== undefined ? { textDecoration: fmt.underline ? "underline" : "none" } : {}),
@@ -80,7 +91,9 @@ function SingleLineRunsView({
             data-studio-run-index={index}
             data-studio-page-number-field={run.isPageField ? "true" : undefined}
             data-studio-total-pages-field={run.isTotalPagesField ? "true" : undefined}
+            data-studio-typographic-latin={compressed ? "true" : undefined}
             data-studio-run-font-size-pt={fmt?.fontSizePt !== undefined ? String(fmt.fontSizePt) : undefined}
+            data-studio-effective-font-size-pt={String(effectivePt)}
             data-studio-run-font-id={fmt?.fontId ?? undefined}
             data-studio-run-color={fmt?.color ?? undefined}
             style={runStyle}
@@ -94,9 +107,9 @@ function SingleLineRunsView({
 }
 
 /** A natural-size mirror preserves textarea wrapping even inside a zoom transform. */
-export function StudioTextFrame({ frameId, historyBridge, text, textRuns, singleLine = false, masterFieldPlaceholder = false, frameWidthMm, frameHeightMm, onAutoHeight, editable, typography, textColor, backgroundColor, borderPattern, showNoneBorderGuide = false, textAlign, paragraphAligns, keyboardLayout, wrapExclusions, skipByLeading = false, onFocus, onText, onRestore, onStyle }: {
+export function StudioTextFrame({ frameId, historyBridge, text, textRuns, singleLine = false, masterFieldPlaceholder = false, compressPageField = true, typographicPreferences, frameWidthMm, frameHeightMm, onAutoHeight, editable, typography, textColor, backgroundColor, borderPattern, showNoneBorderGuide = false, textAlign, paragraphAligns, keyboardLayout, wrapExclusions, skipByLeading = false, onFocus, onText, onRestore, onStyle }: {
   frameId?: string; historyBridge?: StudioFrameHistoryBridge;
-  text: string; textRuns?: FrameTextRun[]; singleLine?: boolean; masterFieldPlaceholder?: boolean; frameWidthMm?: number; frameHeightMm?: number; onAutoHeight?: (heightMm: number) => void;
+  text: string; textRuns?: FrameTextRun[]; singleLine?: boolean; masterFieldPlaceholder?: boolean; compressPageField?: boolean; typographicPreferences?: TypographicPreferences; frameWidthMm?: number; frameHeightMm?: number; onAutoHeight?: (heightMm: number) => void;
   editable: boolean; typography?: DocumentStudioSettings["typography"];
   keyboardLayout?: KeyboardLayout | null;
   wrapExclusions?: readonly RunAroundRect[];
@@ -136,7 +149,15 @@ export function StudioTextFrame({ frameId, historyBridge, text, textRuns, single
   const singleLineModel = singleLine ? buildSingleLineDisplayModel(text, textRuns, masterFieldPlaceholder) : null;
   const displayText = singleLineModel ? singleLineModel.displayText : text;
   const visualRuns = singleLineModel ? singleLineModel.visualRuns : [];
-  const hasInlineRuns = singleLine && visualRuns.some((r) => r.format !== undefined || r.isPageField || r.isTotalPagesField);
+  const effectiveTypographicPrefs = typographicPreferences ?? resolvedTypography.preferences;
+  const latinFactor = singleLine ? resolveSingleLineLatinFactor(effectiveTypographicPrefs, "rtl") : 1;
+  const expandedRuns = singleLine
+    ? expandVisualRunsWithLatinCompression(visualRuns, { latinFactor, compressPageField })
+    : [];
+  const hasInlineRuns =
+    singleLine &&
+    (visualRuns.some((r) => r.format !== undefined || r.isPageField || r.isTotalPagesField) ||
+      (latinFactor < 1 && expandedRuns.some((r) => r.isLatinCompressed)));
   const maxRunSizePt = singleLine
     ? visualRuns.reduce((acc, r) => Math.max(acc, r.format?.fontSizePt ?? size), size)
     : size;
@@ -160,7 +181,7 @@ export function StudioTextFrame({ frameId, historyBridge, text, textRuns, single
     const target = readFormattingTarget(input);
     if (target?.owner !== "frame" || target.input !== input) return;
     input.closest<HTMLElement>("[data-studio-root]")?.dispatchEvent(new Event(FORMATTING_TARGET_CHANGE));
-  }, [leadingKey]);
+  }, [leadingKey, editorFamily, size, textColor, textAlign]);
   const parts = text.split("\n");
   const snapshot = useCallback((): FrameAlignSnapshot => {
     const input = ref.current;
@@ -840,13 +861,13 @@ export function StudioTextFrame({ frameId, historyBridge, text, textRuns, single
   const fieldStyle = paragraphPaint || singleLine ? { ...sharedProps.style, color: "transparent", WebkitTextFillColor: "transparent" } : sharedProps.style;
   return <>
     {backgroundColor ? <div aria-hidden="true" data-studio-text-frame-bg="true" style={{ position: "absolute", inset: 0, background: backgroundColor, pointerEvents: "none" }} /> : null}
-    {singleLine ? <div ref={sizerRef} aria-hidden data-studio-single-line-sizer style={{ ...style, inset: undefined, left: 0, top: 0, width: "100%", height: "auto", minHeight: 0, paddingTop: SINGLE_LINE_PADDING_PX, paddingBottom: SINGLE_LINE_PADDING_PX, overflow: "visible", visibility: "hidden", pointerEvents: "none", borderColor: "transparent" }}>{hasInlineRuns ? <SingleLineRunsView runs={visualRuns} trailingZws={displayText.length === 0} /> : (displayText.length > 0 ? displayText : "\u200b")}</div> : null}
-    {singleLine ? <div ref={textRef} aria-hidden data-studio-single-line-text style={{ ...style, pointerEvents: "none", userSelect: "none" }}>{hasInlineRuns ? <SingleLineRunsView runs={visualRuns} /> : displayText}</div> : null}
+    {singleLine ? <div ref={sizerRef} aria-hidden data-studio-single-line-sizer style={{ ...style, inset: undefined, left: 0, top: 0, width: "100%", height: "auto", minHeight: 0, paddingTop: SINGLE_LINE_PADDING_PX, paddingBottom: SINGLE_LINE_PADDING_PX, overflow: "visible", visibility: "hidden", pointerEvents: "none", borderColor: "transparent" }}>{hasInlineRuns ? <SingleLineRunsView runs={expandedRuns} baseSizePt={size} latinFactor={latinFactor} trailingZws={displayText.length === 0} /> : (displayText.length > 0 ? displayText : "\u200b")}</div> : null}
+    {singleLine ? <div ref={textRef} aria-hidden data-studio-single-line-text style={{ ...style, pointerEvents: "none", userSelect: "none" }}>{hasInlineRuns ? <SingleLineRunsView runs={expandedRuns} baseSizePt={size} latinFactor={latinFactor} /> : displayText}</div> : null}
     {paragraphPaint ? <div ref={visible} aria-hidden data-studio-frame-paragraphs style={{ ...style, borderColor: "transparent", overflow: "hidden", pointerEvents: "none", background: "transparent" }}>{paragraphBlock()}</div> : null}
     {singleLine ? <textarea {...sharedProps} data-studio-text-frame data-studio-text-single-line="true" data-studio-selection-painted="true" style={{ ...fieldStyle, scrollbarWidth: "none" }} /> : <textarea {...sharedProps} data-studio-paragraph-paint={paragraphPaint ? "true" : undefined} data-studio-selection-painted={boxes.length?"true":undefined} style={{ ...fieldStyle, scrollbarWidth: "none" }} />}
-    <div ref={mirror} aria-hidden style={{...style,height:"auto",minHeight:"100%",visibility:"hidden",pointerEvents:"none",borderColor:"transparent",transform:`translate(${- (ref.current?.scrollLeft??0)}px,${- (ref.current?.scrollTop??0)}px)`}}>{paragraphPaint ? paragraphBlock() : (singleLine && hasInlineRuns ? <SingleLineRunsView runs={visualRuns} trailingZws /> : null)}</div>
+    <div ref={mirror} aria-hidden style={{...style,height:"auto",minHeight:"100%",visibility:"hidden",pointerEvents:"none",borderColor:"transparent",transform:`translate(${- (ref.current?.scrollLeft??0)}px,${- (ref.current?.scrollTop??0)}px)`}}>{paragraphPaint ? paragraphBlock() : (singleLine && hasInlineRuns ? <SingleLineRunsView runs={expandedRuns} baseSizePt={size} latinFactor={latinFactor} trailingZws /> : null)}</div>
     {caret?<div key={`${caret.left}:${caret.top}:${caret.height}`} data-studio-frame-caret style={{position:"absolute",...caret,background:"#000",pointerEvents:"none",animation:"qalam-studio-caret-blink 1060ms step-end infinite"}} />:null}
-    {boxes.length>0?<div data-studio-text-frame-selection style={{position:"absolute",inset:0,pointerEvents:"none",overflow:"hidden"}}>{boxes.map((box,i)=><div key={i} data-studio-line-selection style={{position:"absolute",...box,background:"#000",overflow:"hidden"}}><div style={{...style,inset:undefined,left:-box.left,top:-box.top,width:ref.current?.offsetWidth,height:"auto",minHeight:"100%",color:"#fff",borderColor:"transparent",background:"transparent",transform:paragraphPaint?`translate(0,${-(ref.current?.scrollTop??0)}px)`:undefined}}>{paragraphPaint ? paragraphBlock() : (singleLine && hasInlineRuns ? <SingleLineRunsView runs={visualRuns} invertColor trailingZws /> : displayText+"\u200b")}</div></div>)}</div>:null}
+    {boxes.length>0?<div data-studio-text-frame-selection style={{position:"absolute",inset:0,pointerEvents:"none",overflow:"hidden"}}>{boxes.map((box,i)=><div key={i} data-studio-line-selection style={{position:"absolute",...box,background:"#000",overflow:"hidden"}}><div style={{...style,inset:undefined,left:-box.left,top:-box.top,width:ref.current?.offsetWidth,height:"auto",minHeight:"100%",color:"#fff",borderColor:"transparent",background:"transparent",transform:paragraphPaint?`translate(0,${-(ref.current?.scrollTop??0)}px)`:undefined}}>{paragraphPaint ? paragraphBlock() : (singleLine && hasInlineRuns ? <SingleLineRunsView runs={expandedRuns} baseSizePt={size} latinFactor={latinFactor} invertColor trailingZws /> : displayText+"\u200b")}</div></div>)}</div>:null}
     {!singleLine && isOverset ? <div aria-hidden="true" data-studio-text-overset="true" style={{ position: "absolute", left: 0, right: 0, bottom: 0, height: MULTI_LINE_OVERSET_STRIP_HEIGHT_PX, background: MULTI_LINE_OVERSET_COLOR, pointerEvents: "none" }} /> : null}
   </>;
 }

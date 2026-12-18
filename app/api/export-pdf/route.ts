@@ -118,6 +118,7 @@ export async function POST(request: NextRequest) {
           totalPages: doubleSided ? 2 : 1,
           firstPageNumber: settings.page.firstPageNumber,
           pageNumberStyle: settings.page.pageNumberStyle,
+          typographicPreferences: settings.typography.preferences,
         }),
       )
     : [];
@@ -284,6 +285,7 @@ export async function POST(request: NextRequest) {
           totalPages: pageCount,
           firstPageNumber: settings.page.firstPageNumber,
           pageNumberStyle: settings.page.pageNumberStyle,
+          typographicPreferences: settings.typography.preferences,
         }),
       );
       const unifiedMarkupByPage: Record<number, string[]> = {};

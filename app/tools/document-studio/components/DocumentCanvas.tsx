@@ -51,9 +51,13 @@ import { WindowRuler } from "./WindowRuler";
 import { StudioObjectLayer, type StudioFrame, type StudioObjectLayerHandle } from "./StudioObjectLayer";
 import {
   StudioMasterOverlay,
+  type MasterFrameStylePatch,
   type MasterInstanceContextRequest,
+  type MasterStorySelectionRequest,
   type SelectedMasterInstance,
 } from "./StudioMasterOverlay";
+import type { FrameRememberOptions } from "../utils/paragraphAlign";
+import type { MasterStoryHistorySnapshot } from "../utils/studioHistory";
 import type { StudioFrameHistoryBridge } from "./StudioTextFrame";
 import {
   createEmptyMasterPages,
@@ -135,6 +139,12 @@ export default function DocumentCanvas({
   derivedMasterFlowPages = 1,
   onMasterFramesChange,
   onMasterBoxStoryTextChange,
+  onMasterBoxStoryStyleChange,
+  onMasterStoryHistoryRecord,
+  onMasterStoryHistoryCloseGroup,
+  onMasterStoryBlur,
+  masterStorySelectionRequest,
+  onMasterStorySelectionChange,
   onDeleteMasterSide,
   onMasterNumberScriptChange,
   canMigrateLegacyHeaderFooter = false,
@@ -197,6 +207,21 @@ export default function DocumentCanvas({
   derivedMasterFlowPages?: number;
   onMasterFramesChange?: (side: MasterPageSide, frames: MasterFrame[], source?: "gesture" | "sync") => void;
   onMasterBoxStoryTextChange?: (masterFrameId: string, fullText: string) => void;
+  onMasterBoxStoryStyleChange?: (
+    side: MasterPageSide,
+    masterFrameId: string,
+    pageStartParagraphIndex: number,
+    patch: MasterFrameStylePatch,
+  ) => void;
+  onMasterStoryHistoryRecord?: (
+    masterFrameId: string,
+    before: MasterStoryHistorySnapshot,
+    options?: FrameRememberOptions,
+  ) => void;
+  onMasterStoryHistoryCloseGroup?: (masterFrameId: string) => void;
+  onMasterStoryBlur?: (masterFrameId: string) => void;
+  masterStorySelectionRequest?: MasterStorySelectionRequest | null;
+  onMasterStorySelectionChange?: (masterFrameId: string, start: number, end: number) => void;
   onDeleteMasterSide?: (side: MasterPageSide) => void;
   onMasterNumberScriptChange?: (script: PageNumberScript) => void;
   canMigrateLegacyHeaderFooter?: boolean;
@@ -1211,6 +1236,7 @@ export default function DocumentCanvas({
                             gapPx={PAGE_STACK_GAP_PX}
                             firstPageNumber={documentSettings.page.firstPageNumber ?? 1}
                             pageNumberStyle={documentSettings.page.pageNumberStyle}
+                            typographicPreferences={documentSettings.typography.preferences}
                             projection={projection}
                             zoom={zoomFactor}
                             tool={tool}
@@ -1221,6 +1247,12 @@ export default function DocumentCanvas({
                             onUpdateMasterOverride={onUpdateMasterOverride}
                             onMasterContextMenu={onMasterContextMenu}
                             onMasterBoxStoryTextChange={onMasterBoxStoryTextChange}
+                            onMasterBoxStoryStyleChange={onMasterBoxStoryStyleChange}
+                            onMasterStoryHistoryRecord={onMasterStoryHistoryRecord}
+                            onMasterStoryHistoryCloseGroup={onMasterStoryHistoryCloseGroup}
+                            onMasterStoryBlur={onMasterStoryBlur}
+                            masterStorySelectionRequest={masterStorySelectionRequest}
+                            onMasterStorySelectionChange={onMasterStorySelectionChange}
                           />
                         ) : null}
                         <StudioObjectLayer zoom={zoomFactor} projection={projection} runAroundComposition={documentSettings.runAround}
@@ -1360,6 +1392,8 @@ export default function DocumentCanvas({
                         <StudioObjectLayer
                           masterMode
                           masterSpread={isMasterDoubleSpread}
+                          pageNumberStyle={documentSettings.page.pageNumberStyle}
+                          defaultNumberScript={masterPages.defaultNumberScript}
                           zoom={zoomFactor}
                           editor={null}
                           keyboardLayout={keyboardLayout}

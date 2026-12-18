@@ -17,12 +17,94 @@ import {
   type FrameAlignSnapshot,
   type FrameHistory,
   type FrameRememberOptions,
+  type ParagraphAlign,
 } from "./paragraphAlign";
+
+export type MasterStoryHistorySnapshot = {
+  fullText: string;
+  paragraphAligns?: (ParagraphAlign | undefined)[];
+  start: number;
+  end: number;
+};
+
+export type MasterStoryHistory = {
+  remember: (snapshot: MasterStoryHistorySnapshot, options?: FrameRememberOptions) => boolean;
+  undo: (current: MasterStoryHistorySnapshot) => MasterStoryHistorySnapshot | null;
+  redo: (current: MasterStoryHistorySnapshot) => MasterStoryHistorySnapshot | null;
+  closeGroup: () => void;
+  clearFuture: () => void;
+  pastLength: () => number;
+  futureLength: () => number;
+};
+
+const MAX_MASTER_STORY_HISTORY = 100;
+
+function cloneMasterStorySnapshot(snap: MasterStoryHistorySnapshot): MasterStoryHistorySnapshot {
+  return {
+    fullText: snap.fullText,
+    ...(snap.paragraphAligns ? { paragraphAligns: [...snap.paragraphAligns] } : {}),
+    start: snap.start,
+    end: snap.end,
+  };
+}
+
+export function createMasterStoryHistory(): MasterStoryHistory {
+  const past: MasterStoryHistorySnapshot[] = [];
+  const future: MasterStoryHistorySnapshot[] = [];
+  let activeGroupKey: string | null = null;
+  let lastGroupAt = 0;
+
+  return {
+    remember(snapshot, options) {
+      const now = options?.now ?? Date.now();
+      const groupKey = options?.groupKey ?? null;
+      const windowMs = options?.groupWindowMs ?? 700;
+      if (groupKey && activeGroupKey === groupKey && now - lastGroupAt <= windowMs && past.length > 0) {
+        lastGroupAt = now;
+        future.length = 0;
+        return false;
+      }
+      past.push(cloneMasterStorySnapshot(snapshot));
+      if (past.length > MAX_MASTER_STORY_HISTORY) past.shift();
+      future.length = 0;
+      activeGroupKey = groupKey;
+      lastGroupAt = now;
+      return true;
+    },
+    undo(current) {
+      activeGroupKey = null;
+      const prev = past.pop();
+      if (!prev) return null;
+      future.push(cloneMasterStorySnapshot(current));
+      return cloneMasterStorySnapshot(prev);
+    },
+    redo(current) {
+      activeGroupKey = null;
+      const next = future.pop();
+      if (!next) return null;
+      past.push(cloneMasterStorySnapshot(current));
+      return cloneMasterStorySnapshot(next);
+    },
+    closeGroup() {
+      activeGroupKey = null;
+    },
+    clearFuture() {
+      future.length = 0;
+    },
+    pastLength() {
+      return past.length;
+    },
+    futureLength() {
+      return future.length;
+    },
+  };
+}
 
 export type HistoryTimelineEntry =
   | { surface: "story" }
   | { surface: "objects" }
-  | { surface: "frame"; frameId: string };
+  | { surface: "frame"; frameId: string }
+  | { surface: "masterStory"; masterFrameId: string };
 
 export type StudioHistoryAdapters = {
   getStoryUndoDepth: () => number;
@@ -35,6 +117,8 @@ export type StudioHistoryAdapters = {
   restoreFrames: (frames: StudioFrame[], selectedIds: string[] | null) => void;
   getFrameSnapshot: (frameId: string) => FrameAlignSnapshot | null;
   applyFrameSnapshot: (frameId: string, snapshot: FrameAlignSnapshot) => void;
+  getMasterStorySnapshot?: (masterFrameId: string) => MasterStoryHistorySnapshot | null;
+  applyMasterStorySnapshot?: (masterFrameId: string, snapshot: MasterStoryHistorySnapshot) => void;
 };
 
 /**
@@ -46,6 +130,7 @@ export type StudioHistoryAdapters = {
 export function createStudioHistoryCoordinator() {
   let objectHistory: ObjectFrameHistory = createObjectFrameHistory();
   const frameHistories = new Map<string, FrameHistory>();
+  const masterStoryHistories = new Map<string, MasterStoryHistory>();
   let past: HistoryTimelineEntry[] = [];
   let future: HistoryTimelineEntry[] = [];
   let lastStoryUndoDepth = 0;
@@ -60,17 +145,35 @@ export function createStudioHistoryCoordinator() {
     return fh;
   };
 
+  const getMasterStoryHistory = (masterFrameId: string): MasterStoryHistory => {
+    let mh = masterStoryHistories.get(masterFrameId);
+    if (!mh) {
+      mh = createMasterStoryHistory();
+      masterStoryHistories.set(masterFrameId, mh);
+    }
+    return mh;
+  };
+
   const closeAllFrameGroups = (exceptFrameId?: string) => {
     for (const [id, fh] of frameHistories) {
       if (id !== exceptFrameId) fh.closeGroup();
     }
   };
 
-  const clearOtherFutures = (keep?: "story" | "objects" | string) => {
+  const closeAllMasterStoryGroups = (exceptMasterFrameId?: string) => {
+    for (const [id, mh] of masterStoryHistories) {
+      if (id !== exceptMasterFrameId) mh.closeGroup();
+    }
+  };
+
+  const clearOtherFutures = (keep?: "story" | "objects" | string, keepMasterId?: string) => {
     future.length = 0;
     if (keep !== "objects") objectHistory = clearObjectFuture(objectHistory);
     for (const [id, fh] of frameHistories) {
       if (id !== keep) fh.clearFuture();
+    }
+    for (const [id, mh] of masterStoryHistories) {
+      if (id !== keepMasterId) mh.clearFuture();
     }
     if (keep !== "story") storyRedoInvalidated = true;
   };
@@ -100,6 +203,7 @@ export function createStudioHistoryCoordinator() {
     objectHistory = next;
     if (!recorded && !merged) return false;
     closeAllFrameGroups();
+    closeAllMasterStoryGroups();
     closeStoryHistoryGroup();
     clearOtherFutures("objects");
     if (recorded) {
@@ -111,10 +215,12 @@ export function createStudioHistoryCoordinator() {
 
   return {
     getFrameHistory,
+    getMasterStoryHistory,
 
     recordStoryEdit(storyUndoDepth: number): boolean {
       objectHistory = closeObjectHistoryGroup(objectHistory);
       closeAllFrameGroups();
+      closeAllMasterStoryGroups();
       clearOtherFutures("story");
       storyRedoInvalidated = false;
       const pushed = storyUndoDepth > lastStoryUndoDepth || (storyUndoDepth > 0 && past.at(-1)?.surface !== "story");
@@ -137,10 +243,77 @@ export function createStudioHistoryCoordinator() {
       const pushed = fh.remember(before, options);
       if (!pushed) return false;
       closeAllFrameGroups(frameId);
+      closeAllMasterStoryGroups();
       closeStoryHistoryGroup();
       clearOtherFutures(frameId);
       past.push({ surface: "frame", frameId });
       trimSurfacePast((e) => e.surface === "frame" && e.frameId === frameId, fh.pastLength());
+      return true;
+    },
+
+    recordMasterStoryEdit(
+      masterFrameId: string,
+      before: MasterStoryHistorySnapshot,
+      options: FrameRememberOptions | undefined,
+      closeStoryHistoryGroup: () => void,
+    ): boolean {
+      objectHistory = closeObjectHistoryGroup(objectHistory);
+      const mh = getMasterStoryHistory(masterFrameId);
+      const pushed = mh.remember(before, options);
+      if (!pushed) return false;
+      closeAllFrameGroups();
+      closeAllMasterStoryGroups(masterFrameId);
+      closeStoryHistoryGroup();
+      clearOtherFutures(undefined, masterFrameId);
+      past.push({ surface: "masterStory", masterFrameId });
+      trimSurfacePast(
+        (e) => e.surface === "masterStory" && e.masterFrameId === masterFrameId,
+        mh.pastLength(),
+      );
+      return true;
+    },
+
+    closeMasterStoryGroup(masterFrameId: string): void {
+      masterStoryHistories.get(masterFrameId)?.closeGroup();
+    },
+
+    undoMasterStory(masterFrameId: string, adapters: StudioHistoryAdapters): boolean {
+      const mh = masterStoryHistories.get(masterFrameId);
+      if (!mh || !adapters.getMasterStorySnapshot || !adapters.applyMasterStorySnapshot) return false;
+      mh.closeGroup();
+      const currentSnap = adapters.getMasterStorySnapshot(masterFrameId);
+      if (!currentSnap) return false;
+      const prevSnap = mh.undo(currentSnap);
+      if (!prevSnap) return false;
+      for (let i = past.length - 1; i >= 0; i -= 1) {
+        const entry = past[i];
+        if (entry.surface === "masterStory" && entry.masterFrameId === masterFrameId) {
+          past.splice(i, 1);
+          future.push(entry);
+          break;
+        }
+      }
+      adapters.applyMasterStorySnapshot(masterFrameId, prevSnap);
+      return true;
+    },
+
+    redoMasterStory(masterFrameId: string, adapters: StudioHistoryAdapters): boolean {
+      const mh = masterStoryHistories.get(masterFrameId);
+      if (!mh || !adapters.getMasterStorySnapshot || !adapters.applyMasterStorySnapshot) return false;
+      mh.closeGroup();
+      const currentSnap = adapters.getMasterStorySnapshot(masterFrameId);
+      if (!currentSnap) return false;
+      const nextSnap = mh.redo(currentSnap);
+      if (!nextSnap) return false;
+      for (let i = future.length - 1; i >= 0; i -= 1) {
+        const entry = future[i];
+        if (entry.surface === "masterStory" && entry.masterFrameId === masterFrameId) {
+          future.splice(i, 1);
+          past.push(entry);
+          break;
+        }
+      }
+      adapters.applyMasterStorySnapshot(masterFrameId, nextSnap);
       return true;
     },
 
@@ -178,6 +351,7 @@ export function createStudioHistoryCoordinator() {
 
     undo(adapters: StudioHistoryAdapters): boolean {
       closeAllFrameGroups();
+      closeAllMasterStoryGroups();
       while (past.length > 0) {
         const entry = past.pop()!;
         if (entry.surface === "objects") {
@@ -198,6 +372,16 @@ export function createStudioHistoryCoordinator() {
           if (!prevSnap) continue;
           future.push(entry);
           adapters.applyFrameSnapshot(entry.frameId, prevSnap);
+          return true;
+        }
+        if (entry.surface === "masterStory") {
+          const mh = masterStoryHistories.get(entry.masterFrameId);
+          const currentSnap = adapters.getMasterStorySnapshot?.(entry.masterFrameId) ?? null;
+          if (!mh || !currentSnap || !adapters.applyMasterStorySnapshot) continue;
+          const prevSnap = mh.undo(currentSnap);
+          if (!prevSnap) continue;
+          future.push(entry);
+          adapters.applyMasterStorySnapshot(entry.masterFrameId, prevSnap);
           return true;
         }
         if (entry.surface === "story") {
@@ -221,6 +405,7 @@ export function createStudioHistoryCoordinator() {
 
     redo(adapters: StudioHistoryAdapters): boolean {
       closeAllFrameGroups();
+      closeAllMasterStoryGroups();
       while (future.length > 0) {
         const entry = future.pop()!;
         if (entry.surface === "objects") {
@@ -243,6 +428,16 @@ export function createStudioHistoryCoordinator() {
           adapters.applyFrameSnapshot(entry.frameId, nextSnap);
           return true;
         }
+        if (entry.surface === "masterStory") {
+          const mh = masterStoryHistories.get(entry.masterFrameId);
+          const currentSnap = adapters.getMasterStorySnapshot?.(entry.masterFrameId) ?? null;
+          if (!mh || !currentSnap || !adapters.applyMasterStorySnapshot) continue;
+          const nextSnap = mh.redo(currentSnap);
+          if (!nextSnap) continue;
+          past.push(entry);
+          adapters.applyMasterStorySnapshot(entry.masterFrameId, nextSnap);
+          return true;
+        }
         if (entry.surface === "story") {
           if (storyRedoInvalidated || adapters.getStoryRedoDepth() <= 0) continue;
           const ok = adapters.redoStory();
@@ -263,6 +458,7 @@ export function createStudioHistoryCoordinator() {
     reset(storyUndoDepth = 0): void {
       objectHistory = createObjectFrameHistory();
       frameHistories.clear();
+      masterStoryHistories.clear();
       past = [];
       future = [];
       lastStoryUndoDepth = storyUndoDepth;
@@ -294,6 +490,8 @@ export function resolveStudioHistoryShortcut(
   if (!action) return null;
   const target = event.target instanceof Element ? event.target : null;
   if (target?.closest("[role='dialog'], [role='alertdialog']")) return null;
+  // Never intercept Master Mode input shortcuts into normal-page TipTap/object history.
+  if (target?.closest("[data-studio-master-canvas]")) return null;
   if (
     target?.closest("input, textarea, select, [contenteditable='true']")
     && !target.closest(".ProseMirror, [data-studio-text-frame]")

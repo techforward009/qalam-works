@@ -15,16 +15,24 @@ import {
   type MasterPageSide,
 } from "../utils/masterPages";
 import type { PageNumberStyle } from "../utils/documentSettings";
+import { shouldCompressPageNumberField } from "../utils/singleLineRuns";
+import type { TypographicPreferences } from "../utils/typographicPreferences";
 import {
+  getMasterBoxParagraphAligns,
   getMasterBoxStoryText,
   type DocumentMasterStories,
 } from "../utils/linkedStories";
 import {
   distributeSharedMasterStory,
+  paragraphIndexAtOffset,
   resolveMasterStoryPageForOffset,
+  sliceParagraphAlignsForPage,
   spliceMasterStorySliceEdit,
   type DistributedMasterBoxStory,
 } from "../utils/masterStoryFlow";
+import type { StudioTextAlign } from "../utils/documentCommands";
+import type { FrameRememberOptions, ParagraphAlign } from "../utils/paragraphAlign";
+import type { MasterStoryHistorySnapshot } from "../utils/studioHistory";
 import {
   resolvePageRenderStack,
   type DocumentPageOverrides,
@@ -33,6 +41,19 @@ import {
 import type { StudioToolId } from "./InPageToolPalette";
 import { FrameShape } from "./StudioObjectLayer";
 import { StudioTextFrame } from "./StudioTextFrame";
+
+export type MasterStorySelectionRequest = {
+  masterFrameId: string;
+  start: number;
+  end: number;
+  version: number;
+  preventScroll?: boolean;
+};
+
+export type MasterFrameStylePatch = Partial<Pick<MasterFrame, "typography" | "textColor">> & {
+  textAlign?: StudioTextAlign | null;
+  paragraphAligns?: ParagraphAlign[] | null;
+};
 
 const PX_PER_MM = 96 / 25.4;
 const MIN_MASTER_BOX_MM = 4;
@@ -101,6 +122,7 @@ export function StudioMasterOverlay({
   gapPx,
   firstPageNumber = 1,
   pageNumberStyle,
+  typographicPreferences,
   projection,
   zoom = 1,
   tool,
@@ -111,6 +133,12 @@ export function StudioMasterOverlay({
   onUpdateMasterOverride,
   onMasterContextMenu,
   onMasterBoxStoryTextChange,
+  onMasterBoxStoryStyleChange,
+  onMasterStoryHistoryRecord,
+  onMasterStoryHistoryCloseGroup,
+  onMasterStoryBlur,
+  masterStorySelectionRequest = null,
+  onMasterStorySelectionChange,
 }: {
   masterPages: DocumentMasterPages;
   masterStories: DocumentMasterStories;
@@ -122,6 +150,7 @@ export function StudioMasterOverlay({
   gapPx: number;
   firstPageNumber?: number;
   pageNumberStyle?: PageNumberStyle;
+  typographicPreferences?: TypographicPreferences;
   projection?: PageProjection;
   zoom?: number;
   tool: StudioToolId;
@@ -136,10 +165,33 @@ export function StudioMasterOverlay({
   ) => void;
   onMasterContextMenu?: (request: MasterInstanceContextRequest) => void;
   onMasterBoxStoryTextChange?: (masterFrameId: string, fullText: string) => void;
+  onMasterBoxStoryStyleChange?: (
+    side: MasterPageSide,
+    masterFrameId: string,
+    pageStartParagraphIndex: number,
+    patch: MasterFrameStylePatch,
+  ) => void;
+  onMasterStoryHistoryRecord?: (
+    masterFrameId: string,
+    before: MasterStoryHistorySnapshot,
+    options?: FrameRememberOptions,
+  ) => void;
+  onMasterStoryHistoryCloseGroup?: (masterFrameId: string) => void;
+  onMasterStoryBlur?: (masterFrameId: string) => void;
+  masterStorySelectionRequest?: MasterStorySelectionRequest | null;
+  onMasterStorySelectionChange?: (masterFrameId: string, start: number, end: number) => void;
 }) {
   const rootRef = useRef<HTMLDivElement>(null);
   const gestureRef = useRef<ActiveGesture | null>(null);
-  const pendingCaretRef = useRef<{ masterFrameId: string; globalOffset: number; preferNext: boolean } | null>(null);
+  const pendingCaretRef = useRef<{
+    masterFrameId: string;
+    globalStart: number;
+    globalEnd: number;
+    preferNext: boolean;
+    preventScroll?: boolean;
+  } | null>(null);
+  const lastHandledSelVersionRef = useRef<number>(-1);
+  const lastSelectionByFrameRef = useRef<Record<string, { start: number; end: number }>>({});
   const [fontEpoch, setFontEpoch] = useState(0);
   const [livePreview, setLivePreview] = useState<{
     page: number;
@@ -205,8 +257,23 @@ export function StudioMasterOverlay({
     liveStoryRef.current = { fullTextById, distributions };
   }
 
+  // Arm imperative selection/focus requests (initial new-doc focus, Undo/Redo, Find & Replace, Load Example).
+  if (
+    masterStorySelectionRequest &&
+    masterStorySelectionRequest.version !== lastHandledSelVersionRef.current
+  ) {
+    lastHandledSelVersionRef.current = masterStorySelectionRequest.version;
+    pendingCaretRef.current = {
+      masterFrameId: masterStorySelectionRequest.masterFrameId,
+      globalStart: Math.max(0, masterStorySelectionRequest.start),
+      globalEnd: Math.max(masterStorySelectionRequest.start, masterStorySelectionRequest.end),
+      preferNext: false,
+      preventScroll: masterStorySelectionRequest.preventScroll,
+    };
+  }
+
   // After React commits a story edit or expands pageCount for overflow, move focus
-  // and caret seamlessly into the exact page slice that now owns `globalOffset`.
+  // and caret/selection seamlessly into the exact page slice that now owns `globalStart`.
   useLayoutEffect(() => {
     const pending = pendingCaretRef.current;
     if (!pending) return;
@@ -215,7 +282,7 @@ export function StudioMasterOverlay({
       pendingCaretRef.current = null;
       return;
     }
-    const target = resolveMasterStoryPageForOffset(dist, pending.globalOffset, pending.preferNext);
+    const target = resolveMasterStoryPageForOffset(dist, pending.globalStart, pending.preferNext);
     if (!target) {
       pendingCaretRef.current = null;
       return;
@@ -226,14 +293,21 @@ export function StudioMasterOverlay({
     const textarea = rootRef.current?.querySelector<HTMLTextAreaElement>(
       `[data-studio-master-page="${target.page}"][data-studio-master-frame-id="${pending.masterFrameId}"] textarea`,
     );
-    if (!textarea) return;
+    if (!textarea || textarea.closest("[inert]")) return;
     pendingCaretRef.current = null;
     if (document.activeElement !== textarea) {
-      textarea.focus({ preventScroll: false });
+      textarea.focus({ preventScroll: pending.preventScroll ?? false });
     }
-    const clamped = Math.max(0, Math.min(target.localOffset, textarea.value.length));
-    textarea.setSelectionRange(clamped, clamped);
-  }, [distributions, masterStories, pageCount]);
+    const clampedStart = Math.max(0, Math.min(target.localOffset, textarea.value.length));
+    const selLen = Math.max(0, pending.globalEnd - pending.globalStart);
+    const clampedEnd = Math.max(clampedStart, Math.min(clampedStart + selLen, textarea.value.length));
+    textarea.setSelectionRange(clampedStart, clampedEnd);
+    lastSelectionByFrameRef.current[pending.masterFrameId] = {
+      start: pending.globalStart,
+      end: pending.globalEnd,
+    };
+    onMasterStorySelectionChange?.(pending.masterFrameId, pending.globalStart, pending.globalEnd);
+  }, [distributions, masterStories, masterStorySelectionRequest, onMasterStorySelectionChange, pageCount]);
 
   const hasAnyActiveFrames = useMemo(() => {
     const sides: MasterPageSide[] = doubleSided ? ["left", "right"] : ["single"];
@@ -242,12 +316,22 @@ export function StudioMasterOverlay({
 
   if (!hasAnyActiveFrames) return null;
 
+  const syncGlobalSelection = (masterFrameId: string, sliceStartOffset: number, input: HTMLTextAreaElement) => {
+    const localStart = input.selectionStart ?? 0;
+    const localEnd = input.selectionEnd ?? localStart;
+    const globalStart = sliceStartOffset + localStart;
+    const globalEnd = sliceStartOffset + localEnd;
+    lastSelectionByFrameRef.current[masterFrameId] = { start: globalStart, end: globalEnd };
+    onMasterStorySelectionChange?.(masterFrameId, globalStart, globalEnd);
+  };
+
   const commitMasterStoryEdit = (
     mf: MasterFrame,
     side: MasterPageSide,
     page: number,
     nextSliceText: string,
     explicitLocalCaret?: number,
+    editRange?: { start: number; end: number },
   ) => {
     if (!onMasterBoxStoryTextChange) return;
     const liveFull = liveStoryRef.current.fullTextById[mf.id] ?? getMasterBoxStoryText(masterStories, mf.id);
@@ -259,6 +343,45 @@ export function StudioMasterOverlay({
       endOffset: liveFull.length,
       hasOverflow: false,
     };
+
+    // Record coherent pre-edit Master Story history snapshot before mutating.
+    const prevSel = lastSelectionByFrameRef.current[mf.id];
+    const beforeStart =
+      editRange !== undefined
+        ? Math.max(0, Math.min(liveFull.length, liveSlice.startOffset + editRange.start))
+        : prevSel
+          ? Math.max(0, Math.min(liveFull.length, prevSel.start))
+          : liveSlice.endOffset;
+    const beforeEnd =
+      editRange !== undefined
+        ? Math.max(beforeStart, Math.min(liveFull.length, liveSlice.startOffset + editRange.end))
+        : prevSel
+          ? Math.max(beforeStart, Math.min(liveFull.length, prevSel.end))
+          : beforeStart;
+    const lengthDelta = nextSliceText.length - liveSlice.text.length;
+    const isSingleCharInsert = lengthDelta === 1;
+    let insertedChar = "";
+    if (isSingleCharInsert) {
+      let diffIdx = 0;
+      while (diffIdx < liveSlice.text.length && liveSlice.text[diffIdx] === nextSliceText[diffIdx]) {
+        diffIdx += 1;
+      }
+      insertedChar = nextSliceText[diffIdx] ?? "";
+    }
+    const historyOptions: FrameRememberOptions | undefined =
+      isSingleCharInsert && insertedChar && !/\s/.test(insertedChar)
+        ? { groupKey: "insert" }
+        : undefined;
+    onMasterStoryHistoryRecord?.(
+      mf.id,
+      {
+        fullText: liveFull,
+        paragraphAligns: getMasterBoxParagraphAligns(masterStories, mf.id),
+        start: beforeStart,
+        end: beforeEnd,
+      },
+      historyOptions,
+    );
 
     let localCaret = explicitLocalCaret;
     if (localCaret === undefined) {
@@ -286,6 +409,9 @@ export function StudioMasterOverlay({
 
     const updatedFull = spliceMasterStorySliceEdit(liveFull, liveSlice, nextSliceText);
     const globalCaret = Math.max(0, Math.min(updatedFull.length, liveSlice.startOffset + localCaret));
+    lastSelectionByFrameRef.current[mf.id] = { start: globalCaret, end: globalCaret };
+    onMasterStorySelectionChange?.(mf.id, globalCaret, globalCaret);
+
     const nextTotalPages = Math.max(pageCount, 1);
     const nextDist = distributeSharedMasterStory({
       masterFrame: mf,
@@ -301,7 +427,12 @@ export function StudioMasterOverlay({
 
     const target = resolveMasterStoryPageForOffset(nextDist, globalCaret, true);
     if (target && target.page !== page) {
-      pendingCaretRef.current = { masterFrameId: mf.id, globalOffset: globalCaret, preferNext: true };
+      pendingCaretRef.current = {
+        masterFrameId: mf.id,
+        globalStart: globalCaret,
+        globalEnd: globalCaret,
+        preferNext: true,
+      };
     }
     onMasterBoxStoryTextChange(mf.id, updatedFull);
   };
@@ -598,6 +729,12 @@ export function StudioMasterOverlay({
                   active={false}
                   editable={false}
                   masterFieldPlaceholder={false}
+                  compressPageField={shouldCompressPageNumberField(
+                    pageNumberStyle,
+                    mf.pageNumberScript,
+                    masterPages.defaultNumberScript,
+                  )}
+                  typographicPreferences={typographicPreferences}
                   onTextFocus={() => undefined}
                   onText={() => undefined}
                   onRestore={() => undefined}
@@ -618,6 +755,14 @@ export function StudioMasterOverlay({
               hasOverflow: false,
             };
             const fullText = getMasterBoxStoryText(masterStories, mf.id);
+            const story = masterStories.masterBoxStories[mf.id];
+            const sliceParagraphAligns = sliceParagraphAlignsForPage(
+              story,
+              fullText,
+              slice,
+              mf.textAlign ?? (mf.dir === "ltr" ? "left" : "right"),
+            );
+            const startParagraphIndex = paragraphIndexAtOffset(fullText, slice.startOffset);
             const editableInNormal = tool === "text";
 
             return (
@@ -652,8 +797,38 @@ export function StudioMasterOverlay({
                   }
                   handleSelectPointerDown(event);
                 }}
+                onFocusCapture={(event) => {
+                  if (event.target instanceof HTMLTextAreaElement) {
+                    syncGlobalSelection(mf.id, slice.startOffset, event.target);
+                  }
+                }}
+                onSelectCapture={(event) => {
+                  if (event.target instanceof HTMLTextAreaElement) {
+                    syncGlobalSelection(mf.id, slice.startOffset, event.target);
+                  }
+                }}
+                onKeyUpCapture={(event) => {
+                  if (event.target instanceof HTMLTextAreaElement) {
+                    syncGlobalSelection(mf.id, slice.startOffset, event.target);
+                  }
+                }}
+                onBlurCapture={(event) => {
+                  if (event.target instanceof HTMLTextAreaElement) {
+                    onMasterStoryHistoryCloseGroup?.(mf.id);
+                    onMasterStoryBlur?.(mf.id);
+                  }
+                }}
                 onKeyDownCapture={(event) => {
-                  if (!editableInNormal || event.key !== "Backspace" || event.altKey || event.ctrlKey || event.metaKey) return;
+                  if (!editableInNormal) return;
+                  if (
+                    !event.ctrlKey &&
+                    !event.metaKey &&
+                    !event.altKey &&
+                    ["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End"].includes(event.key)
+                  ) {
+                    onMasterStoryHistoryCloseGroup?.(mf.id);
+                  }
+                  if (event.key !== "Backspace" || event.altKey || event.ctrlKey || event.metaKey) return;
                   const target = event.target;
                   if (!(target instanceof HTMLTextAreaElement)) return;
                   if ((target.selectionStart ?? 0) !== 0 || (target.selectionEnd ?? 0) !== 0) return;
@@ -662,6 +837,12 @@ export function StudioMasterOverlay({
                   if (liveSlice.startOffset <= 0 || !onMasterBoxStoryTextChange) return;
                   event.preventDefault();
                   event.stopPropagation();
+                  onMasterStoryHistoryRecord?.(mf.id, {
+                    fullText: liveFull,
+                    paragraphAligns: getMasterBoxParagraphAligns(masterStories, mf.id),
+                    start: liveSlice.startOffset,
+                    end: liveSlice.startOffset,
+                  });
                   const nextOffset = liveSlice.startOffset - 1;
                   const updatedFull = liveFull.slice(0, nextOffset) + liveFull.slice(liveSlice.startOffset);
                   const nextDist = distributeSharedMasterStory({
@@ -675,7 +856,12 @@ export function StudioMasterOverlay({
                   });
                   liveStoryRef.current.fullTextById[mf.id] = updatedFull;
                   liveStoryRef.current.distributions.set(mf.id, nextDist);
-                  pendingCaretRef.current = { masterFrameId: mf.id, globalOffset: nextOffset, preferNext: false };
+                  pendingCaretRef.current = {
+                    masterFrameId: mf.id,
+                    globalStart: nextOffset,
+                    globalEnd: nextOffset,
+                    preferNext: false,
+                  };
                   onMasterBoxStoryTextChange(mf.id, updatedFull);
                 }}
                 onContextMenu={handleContextMenu}
@@ -687,20 +873,38 @@ export function StudioMasterOverlay({
                   frameWidthMm={mf.wMm}
                   frameHeightMm={mf.hMm}
                   editable={editableInNormal}
-                  typography={mf.typography}
-                  textColor={mf.textColor}
+                  typography={mf.typography ?? story?.typography}
+                  textColor={mf.textColor ?? story?.textColor}
                   backgroundColor={mf.backgroundColor}
                   borderPattern={mf.borderPattern}
                   textAlign={mf.textAlign}
+                  paragraphAligns={sliceParagraphAligns}
                   keyboardLayout={keyboardLayout}
-                  onFocus={() => undefined}
-                  onText={(nextSliceText) => {
-                    commitMasterStoryEdit(mf, item.side, page, nextSliceText);
+                  onFocus={() => {
+                    onSelectMasterInstance?.(null);
+                  }}
+                  onText={(nextSliceText, editRange) => {
+                    commitMasterStoryEdit(mf, item.side, page, nextSliceText, undefined, editRange);
                   }}
                   onRestore={(snap) => {
                     commitMasterStoryEdit(mf, item.side, page, snap.text);
                   }}
-                  onStyle={() => undefined}
+                  onStyle={(patch) => {
+                    if (patch.paragraphAligns !== undefined || patch.textAlign !== undefined) {
+                      const liveFull = liveStoryRef.current.fullTextById[mf.id] ?? fullText;
+                      const prevSel = lastSelectionByFrameRef.current[mf.id] ?? {
+                        start: slice.startOffset,
+                        end: slice.startOffset,
+                      };
+                      onMasterStoryHistoryRecord?.(mf.id, {
+                        fullText: liveFull,
+                        paragraphAligns: getMasterBoxParagraphAligns(masterStories, mf.id),
+                        start: prevSel.start,
+                        end: prevSel.end,
+                      });
+                    }
+                    onMasterBoxStoryStyleChange?.(item.side, mf.id, startParagraphIndex, patch);
+                  }}
                 />
                 {renderSelectionChrome()}
               </div>

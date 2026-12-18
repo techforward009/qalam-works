@@ -9,7 +9,12 @@ import { normalizeSafeHex } from './studioColors';
 import { cssBorderStyleForPattern, isValidBorderPattern, resolveBorderStrokes } from './borderPatterns';
 import { validRunAroundFields } from './runAround';
 import { normalizeSingleLineText } from './singleLineFrame';
-import { isValidFrameTextRuns } from './singleLineRuns';
+import {
+  effectiveCompressedFontSizePt,
+  isValidFrameTextRuns,
+  resolveSingleLineLatinFactor,
+  splitLatinCompressionSegments,
+} from './singleLineRuns';
 
 export const PRINT_FRAME_LIMITS = { count: 200, pages: 100, mm: 2000, text: 10000, totalText: 50000 } as const;
 const kinds = new Set([
@@ -182,20 +187,35 @@ export function renderPrintFrame(frame: StudioFrame, textHtml?: string): string 
     const textAlign = frame.textAlign === 'justify-all' ? 'justify' : frame.textAlign ?? 'start';
     const textAlignLast = frame.textAlign === 'justify-all' ? 'text-align-last:justify;' : '';
     const paragraphs = frameParagraphMarkup(frame, leading);
+    const latinFactor = frame.singleLine ? resolveSingleLineLatinFactor(t.preferences, 'rtl') : 1;
     const singleLineRunsHtml =
-      frame.singleLine && frame.textRuns && frame.textRuns.length > 0
-        ? frame.textRuns
+      frame.singleLine && (frame.textRuns?.length || (latinFactor < 1 && normalizeSingleLineText(frame.text).length > 0))
+        ? (frame.textRuns && frame.textRuns.length > 0 ? frame.textRuns : [{ text: normalizeSingleLineText(frame.text) }])
             .map((run) => {
               const fmt = run.format;
-              const decls: string[] = [];
-              if (fmt?.fontId) decls.push(`font-family:${escape(getFontById(fmt.fontId).cssStack)}!important`);
-              if (fmt?.fontSizePt !== undefined) decls.push(`font-size:${fmt.fontSizePt}pt`);
-              if (fmt?.bold !== undefined) decls.push(`font-weight:${fmt.bold ? 700 : 400}`);
-              if (fmt?.italic !== undefined) decls.push(`font-style:${fmt.italic ? 'italic' : 'normal'}`);
-              if (fmt?.underline !== undefined) decls.push(`text-decoration:${fmt.underline ? 'underline' : 'none'}`);
-              if (fmt?.color) decls.push(`color:${escape(fmt.color)}`);
-              const body = escape(normalizeSingleLineText(run.text));
-              return decls.length > 0 ? `<span data-print-inline-run="true" style="${decls.join(';')}">${body}</span>` : body;
+              const authoredPt = fmt?.fontSizePt ?? t.bodyFontSizePt;
+              const normalizedText = normalizeSingleLineText(run.text);
+              const segments = latinFactor < 1
+                ? splitLatinCompressionSegments(normalizedText)
+                : [{ text: normalizedText, isLatin: false }];
+              return segments
+                .map((seg) => {
+                  const compressed = seg.isLatin && latinFactor < 1;
+                  const effectivePt = effectiveCompressedFontSizePt(authoredPt, latinFactor, compressed);
+                  const decls: string[] = [];
+                  if (fmt?.fontId) decls.push(`font-family:${escape(getFontById(fmt.fontId).cssStack)}!important`);
+                  if (fmt?.fontSizePt !== undefined || compressed) decls.push(`font-size:${effectivePt}pt`);
+                  if (fmt?.bold !== undefined) decls.push(`font-weight:${fmt.bold ? 700 : 400}`);
+                  if (fmt?.italic !== undefined) decls.push(`font-style:${fmt.italic ? 'italic' : 'normal'}`);
+                  if (fmt?.underline !== undefined) decls.push(`text-decoration:${fmt.underline ? 'underline' : 'none'}`);
+                  if (fmt?.color) decls.push(`color:${escape(fmt.color)}`);
+                  const body = escape(seg.text);
+                  const latinAttr = compressed ? ' data-typographic-latin="true"' : '';
+                  return decls.length > 0
+                    ? `<span data-print-inline-run="true"${latinAttr} style="${decls.join(';')}">${body}</span>`
+                    : body;
+                })
+                .join('');
             })
             .join('')
         : null;

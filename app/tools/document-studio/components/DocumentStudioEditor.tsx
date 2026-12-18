@@ -15,6 +15,8 @@ import {
   createDefaultMasterPages,
   createEmptyMasterPages,
   deleteMasterSide,
+  getActiveDefaultMasterWritingFrame,
+  getActiveMasterMultiLineFrames,
   hasActiveMasterSingleLineContent,
   hasAnyMasterPageData,
   hasLegacyHeaderFooterContent,
@@ -24,6 +26,7 @@ import {
   resolveEffectivePageNumberStyle,
   resolveMasterEntrySideForPage,
   restoreDeletedMasterSide,
+  syncMasterPagesWithPageSetup,
   type DocumentMasterPages,
   type MasterFrame,
   type MasterPageSide,
@@ -31,10 +34,16 @@ import {
 } from "../utils/masterPages";
 import {
   createEmptyMasterStories,
+  getMasterBoxParagraphAligns,
+  getMasterBoxStoryText,
   guardMasterFramesUpdate,
   guardMasterSideDeletion,
   hasAnyMasterStories,
+  migrateMasterBoxStoryId,
   pruneMasterBoxStories,
+  restoreMasterBoxStoryState,
+  updateMasterBoxStoryFormatting,
+  updateMasterBoxStoryParagraphAligns,
   updateMasterBoxStoryText,
   type DocumentMasterStories,
 } from "../utils/linkedStories";
@@ -58,7 +67,12 @@ import {
   type PageStackItemRef,
 } from "../utils/pageStacking";
 import { StudioMasterContextMenu, type MasterContextActionId } from "./StudioMasterContextMenu";
-import type { MasterInstanceContextRequest, SelectedMasterInstance } from "./StudioMasterOverlay";
+import type {
+  MasterFrameStylePatch,
+  MasterInstanceContextRequest,
+  MasterStorySelectionRequest,
+  SelectedMasterInstance,
+} from "./StudioMasterOverlay";
 import {
   computeDerivedMasterFlowPages,
   materializeDocumentFramesForPages,
@@ -233,7 +247,11 @@ import DocumentMenuBar from "./DocumentMenuBar";
 import { StudioTextContextMenu, type StudioTextActions } from "./StudioTextContextMenu";
 import type { StudioFrameHistoryBridge } from "./StudioTextFrame";
 import type { FrameAlignSnapshot, FrameRememberOptions } from "../utils/paragraphAlign";
-import { createStudioHistoryCoordinator, resolveStudioHistoryShortcut } from "../utils/studioHistory";
+import {
+  createStudioHistoryCoordinator,
+  resolveStudioHistoryShortcut,
+  type MasterStoryHistorySnapshot,
+} from "../utils/studioHistory";
 import { StudioCharacterDialog } from "./StudioCharacterDialog";
 import { StudioParagraphDialog } from "./StudioParagraphDialog";
 import { StudioRunAroundDialog } from "./StudioRunAroundDialog";
@@ -352,6 +370,9 @@ export async function readPdfExportError(response: Response): Promise<string> {
 const AUTOSAVE_DEBOUNCE_MS = 1000;
 const LARGE_DOCUMENT_CHAR_THRESHOLD = 5000;
 const ANALYSIS_DEBOUNCE_MS = 300;
+/** Serializes library bootstrap across React StrictMode double-mounts so a fresh
+ * browser profile never races to create duplicate initial documents. */
+let activeBootstrapLock: Promise<void> | null = null;
 
 function getInitialDraftContent(): DocNode | string {
   if (typeof window === "undefined") return "<p></p>";
@@ -417,6 +438,89 @@ export default function DocumentStudioEditor({ fillWindow = false }: { fillWindo
   selectedMasterInstanceRef.current = selectedMasterInstance;
   const [masterContextMenu, setMasterContextMenu] = useState<MasterInstanceContextRequest | null>(null);
   const [masterDeleteWarning, setMasterDeleteWarning] = useState<{ messageEn: string; messageUr: string } | null>(null);
+  const [masterActionNotice, setMasterActionNotice] = useState<string | null>(null);
+  const [masterStorySelectionRequest, setMasterStorySelectionRequest] = useState<MasterStorySelectionRequest | null>(null);
+  const masterStorySelectionVersionRef = useRef(0);
+  const masterStorySelectionByFrameRef = useRef<Record<string, { start: number; end: number }>>({});
+  const masterSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pendingMasterPersistRef = useRef<{
+    docId: string;
+    masterPages: DocumentMasterPages;
+    masterStories: DocumentMasterStories;
+    pageOverrides: DocumentPageOverrides;
+  } | null>(null);
+  const requestMasterStorySelection = useCallback(
+    (masterFrameId: string, start: number, end = start, preventScroll = false) => {
+      masterStorySelectionVersionRef.current += 1;
+      setMasterStorySelectionRequest({
+        masterFrameId,
+        start: Math.max(0, start),
+        end: Math.max(start, end),
+        version: masterStorySelectionVersionRef.current,
+        preventScroll,
+      });
+    },
+    [],
+  );
+
+  const flushPendingMasterPersist = useCallback(async (): Promise<void> => {
+    if (masterSaveTimerRef.current) {
+      clearTimeout(masterSaveTimerRef.current);
+      masterSaveTimerRef.current = null;
+    }
+    const pending = pendingMasterPersistRef.current;
+    if (!pending) return;
+    pendingMasterPersistRef.current = null;
+    const library = libraryRef.current;
+    if (!library) return;
+    try {
+      await sessionWrites.current.write(() =>
+        library.updateDocument(pending.docId, {
+          masterPages: pending.masterPages,
+          masterStories: pending.masterStories,
+          pageOverrides: pending.pageOverrides,
+        }),
+      );
+      if (pending.docId === activeDocumentIdRef.current && !pendingMasterPersistRef.current) {
+        setSaveStatus("saved");
+      }
+    } catch (err) {
+      console.error("Master state autosave failed:", err);
+      setSaveStatus("error");
+    }
+  }, []);
+
+  const scheduleMasterPersist = useCallback(
+    (
+      nextMasterPages: DocumentMasterPages,
+      nextMasterStories: DocumentMasterStories,
+      nextPageOverrides: DocumentPageOverrides,
+    ) => {
+      const id = activeDocumentIdRef.current;
+      if (!libraryRef.current || !id) return;
+      pendingMasterPersistRef.current = {
+        docId: id,
+        masterPages: nextMasterPages,
+        masterStories: nextMasterStories,
+        pageOverrides: nextPageOverrides,
+      };
+      setSaveStatus("saving");
+      if (masterSaveTimerRef.current) clearTimeout(masterSaveTimerRef.current);
+      masterSaveTimerRef.current = setTimeout(() => {
+        masterSaveTimerRef.current = null;
+        void flushPendingMasterPersist();
+      }, 400);
+    },
+    [flushPendingMasterPersist],
+  );
+
+  const cancelPendingMasterPersist = useCallback(() => {
+    if (masterSaveTimerRef.current) {
+      clearTimeout(masterSaveTimerRef.current);
+      masterSaveTimerRef.current = null;
+    }
+    pendingMasterPersistRef.current = null;
+  }, []);
   const [canvasTool, setCanvasTool] = useState<StudioToolId>("text");
   const canvasToolRef = useRef(canvasTool);
   canvasToolRef.current = canvasTool;
@@ -451,11 +555,14 @@ export default function DocumentStudioEditor({ fillWindow = false }: { fillWindo
   });
 
   useEffect(() => {
-    saveDocumentSettings(documentSettings);
     documentSettingsRef.current = documentSettings;
     const library = libraryRef.current;
     const id = activeDocumentIdRef.current;
+    // Wait until library bootstrap has checked legacy migration before writing
+    // `qalam-document-studio-settings-v1` to localStorage, so a brand-new profile
+    // is never misclassified as a pre-library legacy draft without masterPages.
     if (!libraryReadyRef.current || !library || !id) return;
+    saveDocumentSettings(documentSettings);
     setPendingMetadataWrites(count=>count+1);
     void sessionWrites.current.write(() => library.updateDocument(id, { documentSettings })).catch((err) => {
       console.error("Failed to save document settings:", err);
@@ -923,9 +1030,82 @@ export default function DocumentStudioEditor({ fillWindow = false }: { fillWindo
     applyDocumentDirection(editor, dir);
   }, [editor, dir]);
 
+  const activeDefaultMasterWriting = getActiveDefaultMasterWritingFrame(
+    masterPages,
+    documentSettings.page.doubleSided === true,
+  );
+
+  const getEffectiveDocumentPlainText = useCallback((): string => {
+    const doubleSided = documentSettingsRef.current.page.doubleSided === true;
+    const masterFrames = getActiveMasterMultiLineFrames(masterPagesRef.current, doubleSided);
+    const masterParts = masterFrames
+      .map(({ frame }) => getMasterBoxStoryText(masterStoriesRef.current, frame.id))
+      .filter((t) => t.length > 0);
+    const storyText = editor ? editorToPlainText(editor, dirRef.current) : "";
+    if (masterParts.length > 0) {
+      return storyText.trim().length > 0 ? `${masterParts.join("\n\n")}\n\n${storyText}` : masterParts.join("\n\n");
+    }
+    return storyText;
+  }, [editor]);
+
+  const buildEffectiveAnalysisDoc = useCallback(
+    (tiptapJson: DocNode): DocNode => {
+      const doubleSided = documentSettingsRef.current.page.doubleSided === true;
+      const defaultWriting = getActiveDefaultMasterWritingFrame(masterPagesRef.current, doubleSided);
+      const masterFrames = getActiveMasterMultiLineFrames(masterPagesRef.current, doubleSided);
+      const masterParts = masterFrames
+        .map(({ frame }) => getMasterBoxStoryText(masterStoriesRef.current, frame.id))
+        .filter((t) => t.length > 0);
+      if (masterParts.length === 0 && !defaultWriting) return tiptapJson;
+      const masterText = masterParts.join("\n");
+      const masterDoc = plainTextToDocNodeWithDir(masterText, dirRef.current);
+      const tiptapText = extractPlainText(tiptapJson, dirRef.current).trim();
+      if (!tiptapText.length || defaultWriting) return masterDoc;
+      return {
+        type: "doc",
+        content: [...(masterDoc.content ?? []), ...(tiptapJson.content ?? [])],
+      };
+    },
+    [],
+  );
+
   const handleLoadExample = () => {
     if (!editor) return;
     const exampleDoc = buildDocumentStudioExample(dir);
+    const defaultWriting = getActiveDefaultMasterWritingFrame(
+      masterPagesRef.current,
+      documentSettingsRef.current.page.doubleSided === true,
+    );
+    if (defaultWriting) {
+      const exampleText = extractPlainText(exampleDoc, dir);
+      const frameId = defaultWriting.frame.id;
+      const prevText = getMasterBoxStoryText(masterStoriesRef.current, frameId);
+      const prevSel = masterStorySelectionByFrameRef.current[frameId] ?? { start: 0, end: 0 };
+      if (
+        historyCoordinatorRef.current.recordMasterStoryEdit(
+          frameId,
+          {
+            fullText: prevText,
+            paragraphAligns: getMasterBoxParagraphAligns(masterStoriesRef.current, frameId),
+            start: prevSel.start,
+            end: prevSel.end,
+          },
+          undefined,
+          () => closeStoryHistoryGroupRef.current(),
+        )
+      ) {
+        setObjectHistoryVersion((v) => v + 1);
+      }
+      const nextStories = updateMasterBoxStoryText(masterStoriesRef.current, frameId, exampleText, dir);
+      masterStoriesRef.current = nextStories;
+      setMasterStories(nextStories);
+      setMasterActionNotice(null);
+      setExampleJustLoaded(true);
+      requestMasterStorySelection(frameId, 0, 0);
+      scheduleMasterPersist(masterPagesRef.current, nextStories, pageOverridesRef.current);
+      trackEvent("tool_example", { tool: "document_studio" });
+      return;
+    }
     editor.chain().focus().run();
     setEditorContent(editor, exampleDoc, "user");
     // NOTE: applyDocumentDirection is intentionally NOT called here.
@@ -943,40 +1123,73 @@ export default function DocumentStudioEditor({ fillWindow = false }: { fillWindo
   };
 
   const handleFocusPaste = () => {
+    const defaultWriting = getActiveDefaultMasterWritingFrame(
+      masterPagesRef.current,
+      documentSettingsRef.current.page.doubleSided === true,
+    );
+    if (defaultWriting) {
+      requestMasterStorySelection(defaultWriting.frame.id, 0, 0);
+      return;
+    }
     editor?.chain().focus().run();
   };
 
 
   useEffect(() => {
+    const flushOnHide = () => {
+      if (document.visibilityState === "hidden") void flushPendingMasterPersist();
+    };
+    const flushOnUnload = () => {
+      void flushPendingMasterPersist();
+    };
+    document.addEventListener("visibilitychange", flushOnHide);
+    window.addEventListener("beforeunload", flushOnUnload);
     return () => {
+      document.removeEventListener("visibilitychange", flushOnHide);
+      window.removeEventListener("beforeunload", flushOnUnload);
+      void flushPendingMasterPersist();
       if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
       if (analysisTimerRef.current) clearTimeout(analysisTimerRef.current);
     };
-  }, []);
+  }, [flushPendingMasterPersist]);
 
   // Initial stats/health for whatever content loaded first (fresh empty
   // doc or a restored draft) — onUpdate only fires on subsequent user
   // edits, not on the editor's own first mount.
   useEffect(() => {
     if (editor) {
-      setOutline(extractDocumentOutline(editor.getJSON()));
+      const effectiveDoc = buildEffectiveAnalysisDoc(editor.getJSON() as DocNode);
+      setOutline(extractDocumentOutline(effectiveDoc));
     }
-  }, [editor]);
+  }, [editor, masterStories, masterPages, buildEffectiveAnalysisDoc]);
 
   useEffect(() => {
     if (!editor) return;
-    const json = editor.getJSON();
-    const context = createDocumentAnalysisContext(json, processingLanguage);
-    setStats(buildDocumentStats(json, context));
-    setHealth(buildDocumentHealthReport(json, context));
-    setReviewState((prev) => refreshPendingSuggestions(prev, generateDocumentSuggestions(json, context, glossaryRef.current)));
+    const effectiveDoc = buildEffectiveAnalysisDoc(editor.getJSON() as DocNode);
+    const context = createDocumentAnalysisContext(effectiveDoc, processingLanguage);
+    setStats(buildDocumentStats(effectiveDoc, context));
+    setHealth(buildDocumentHealthReport(effectiveDoc, context));
+    setReviewState((prev) => refreshPendingSuggestions(prev, generateDocumentSuggestions(effectiveDoc, context, glossaryRef.current)));
     if (hasAuditReportRef.current) {
-      setAuditReport(buildDocumentAuditReport(json as DocNode, context, processingLanguage));
+      setAuditReport(buildDocumentAuditReport(effectiveDoc, context, processingLanguage));
     }
-  }, [processingLanguage, editor]);
+  }, [processingLanguage, editor, masterStories, masterPages, documentSettings.page.doubleSided, buildEffectiveAnalysisDoc]);
 
   const handleWrapperClick = (e: React.MouseEvent<HTMLDivElement>) => {
     if (!editor || canvasTool !== "text" || e.detail > 1) return;
+    const defaultWriting = getActiveDefaultMasterWritingFrame(
+      masterPagesRef.current,
+      documentSettingsRef.current.page.doubleSided === true,
+    );
+    if (defaultWriting) {
+      const target = e.target as HTMLElement;
+      if (target.closest("button, a, input, select, textarea, img, [data-resize-container]")) return;
+      const prevSel = masterStorySelectionByFrameRef.current[defaultWriting.frame.id];
+      const len = getMasterBoxStoryText(masterStoriesRef.current, defaultWriting.frame.id).length;
+      const offset = prevSel ? Math.min(prevSel.start, len) : len;
+      requestMasterStorySelection(defaultWriting.frame.id, offset, offset, true);
+      return;
+    }
     if (editor.isFocused && !editor.state.selection.empty) return;
     const target = e.target as HTMLElement;
     if (target.closest("button, a, input, select, textarea, img, [data-resize-container]")) return;
@@ -1019,6 +1232,37 @@ export default function DocumentStudioEditor({ fillWindow = false }: { fillWindo
       setMinimumPages(1);
       const id = activeDocumentIdRef.current;
       if (id) writeStoredMinimumPages(id, 1);
+      const defaultWriting = getActiveDefaultMasterWritingFrame(
+        masterPagesRef.current,
+        documentSettingsRef.current.page.doubleSided === true,
+      );
+      if (defaultWriting) {
+        const frameId = defaultWriting.frame.id;
+        const prevText = getMasterBoxStoryText(masterStoriesRef.current, frameId);
+        if (prevText.length > 0) {
+          const prevSel = masterStorySelectionByFrameRef.current[frameId] ?? { start: 0, end: 0 };
+          if (
+            historyCoordinatorRef.current.recordMasterStoryEdit(
+              frameId,
+              {
+                fullText: prevText,
+                paragraphAligns: getMasterBoxParagraphAligns(masterStoriesRef.current, frameId),
+                start: prevSel.start,
+                end: prevSel.end,
+              },
+              undefined,
+              () => closeStoryHistoryGroupRef.current(),
+            )
+          ) {
+            setObjectHistoryVersion((v) => v + 1);
+          }
+        }
+        const nextStories = updateMasterBoxStoryText(masterStoriesRef.current, frameId, "", dir);
+        masterStoriesRef.current = nextStories;
+        setMasterStories(nextStories);
+        requestMasterStorySelection(frameId, 0, 0);
+        scheduleMasterPersist(masterPagesRef.current, nextStories, pageOverridesRef.current);
+      }
       setEditorContent(editor, emptyDocumentContent(dir), "user");
     }
   };
@@ -1098,8 +1342,17 @@ export default function DocumentStudioEditor({ fillWindow = false }: { fillWindo
     hasAuditReportRef.current = false;
     setIsAuditStale(false);
     setVisiblePage(1);
-    pendingStartFocusRef.current = Boolean(options?.focusAtStart);
-    if (editor) {
+    setMasterActionNotice(null);
+    masterStorySelectionByFrameRef.current = {};
+    const defaultWriting = getActiveDefaultMasterWritingFrame(
+      restoredMasterPages,
+      settings.page.doubleSided === true,
+    );
+    pendingStartFocusRef.current = Boolean(options?.focusAtStart || (defaultWriting && canvasToolRef.current === "text"));
+    if (defaultWriting && (options?.focusAtStart || canvasToolRef.current === "text")) {
+      editor?.commands.blur();
+      requestMasterStorySelection(defaultWriting.frame.id, 0, 0, true);
+    } else if (editor) {
       const wantTextFocus = Boolean(options?.focusAtStart);
       let remaining = 6;
       const place = () => {
@@ -1134,6 +1387,7 @@ export default function DocumentStudioEditor({ fillWindow = false }: { fillWindo
     const id = activeDocumentIdRef.current;
     if (!library || !id || !editor) return;
     if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
+    cancelPendingMasterPersist();
     sessionColumns.current.set(id, { count: columnCount, gutter: columnGutterMm });
     // Serialize metadata and autosave before taking the final, current snapshot.
     await sessionWrites.current.drain();
@@ -1340,8 +1594,12 @@ export default function DocumentStudioEditor({ fillWindow = false }: { fillWindo
   useEffect(() => {
     if (!editor) return;
     let cancelled = false;
-    const bootstrap = async () => {
+    const runBootstrap = async () => {
       try {
+        if (activeBootstrapLock) {
+          await activeBootstrapLock.catch(() => undefined);
+          if (cancelled) return;
+        }
         const library = await getDocumentLibrary();
         if (cancelled) return;
         libraryRef.current = library;
@@ -1364,7 +1622,7 @@ export default function DocumentStudioEditor({ fillWindow = false }: { fillWindo
           const list = await library.listDocuments();
           const fallback = existing ?? (list[0] ? await library.getDocument(list[0].id) : null);
           if (fallback) {
-            applyRecordToEditor(fallback);
+            applyRecordToEditor(fallback, { focusAtStart: true });
           } else {
             await createAndOpenDocument();
           }
@@ -1372,23 +1630,59 @@ export default function DocumentStudioEditor({ fillWindow = false }: { fillWindo
         if (cancelled) return;
         await refreshLibraryList(library);
         libraryReadyRef.current = true;
+        saveDocumentSettings(documentSettingsRef.current);
       } catch (err) {
         console.error("Document library bootstrap failed:", err);
         libraryReadyRef.current = false;
         setSaveStatus("error");
       }
     };
-    void bootstrap();
+    const promise = runBootstrap().finally(() => {
+      if (activeBootstrapLock === promise) activeBootstrapLock = null;
+    });
+    activeBootstrapLock = promise;
     return () => {
       cancelled = true;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [editor]);
 
-  /** Clear TipTap content + related UI state (parallel to Quality Checker Clear). */
+  /** Clear active writing surface (default Master Writing Frame or TipTap) + related UI state. */
   const handleClearText = () => {
     if (!editor) return;
-    editor.commands.clearContent(true);
+    const defaultWriting = getActiveDefaultMasterWritingFrame(
+      masterPagesRef.current,
+      documentSettingsRef.current.page.doubleSided === true,
+    );
+    if (defaultWriting) {
+      const frameId = defaultWriting.frame.id;
+      const prevText = getMasterBoxStoryText(masterStoriesRef.current, frameId);
+      if (prevText.length > 0) {
+        const prevSel = masterStorySelectionByFrameRef.current[frameId] ?? { start: 0, end: 0 };
+        if (
+          historyCoordinatorRef.current.recordMasterStoryEdit(
+            frameId,
+            {
+              fullText: prevText,
+              paragraphAligns: getMasterBoxParagraphAligns(masterStoriesRef.current, frameId),
+              start: prevSel.start,
+              end: prevSel.end,
+            },
+            undefined,
+            () => closeStoryHistoryGroupRef.current(),
+          )
+        ) {
+          setObjectHistoryVersion((v) => v + 1);
+        }
+      }
+      const nextStories = updateMasterBoxStoryText(masterStoriesRef.current, frameId, "", dir);
+      masterStoriesRef.current = nextStories;
+      setMasterStories(nextStories);
+      requestMasterStorySelection(frameId, 0, 0);
+      scheduleMasterPersist(masterPagesRef.current, nextStories, pageOverridesRef.current);
+    } else {
+      editor.commands.clearContent(true);
+    }
     setExampleJustLoaded(false);
     setPreview(null);
     setAlreadyClean(false);
@@ -1651,6 +1945,62 @@ export default function DocumentStudioEditor({ fillWindow = false }: { fillWindo
     setExampleJustLoaded(false);
     if (!editor) return;
     try {
+      const defaultWriting = getActiveDefaultMasterWritingFrame(
+        masterPagesRef.current,
+        documentSettingsRef.current.page.doubleSided === true,
+      );
+      if (defaultWriting) {
+        const frameId = defaultWriting.frame.id;
+        const beforePlain = getMasterBoxStoryText(masterStoriesRef.current, frameId);
+        const currentJson = plainTextToDocNodeWithDir(beforePlain, dir);
+        const result = normalizeDocumentNodes(currentJson, processingLanguage);
+        setLastResolved(result.report.resolvedLanguage);
+        trackEvent("tool_process", {
+          tool: "document_studio",
+          mode: processingLanguage,
+          resolved_mode: result.report.resolvedLanguage,
+          success: true,
+        });
+        if (!result.changed) {
+          setAlreadyClean(true);
+          setPreview(null);
+          return;
+        }
+        const normalizedPlain = extractPlainText(result.document, dir);
+        const prevSel = masterStorySelectionByFrameRef.current[frameId] ?? { start: 0, end: 0 };
+        if (
+          historyCoordinatorRef.current.recordMasterStoryEdit(
+            frameId,
+            {
+              fullText: beforePlain,
+              paragraphAligns: getMasterBoxParagraphAligns(masterStoriesRef.current, frameId),
+              start: prevSel.start,
+              end: prevSel.end,
+            },
+            undefined,
+            () => closeStoryHistoryGroupRef.current(),
+          )
+        ) {
+          setObjectHistoryVersion((v) => v + 1);
+        }
+        const nextStories = updateMasterBoxStoryText(masterStoriesRef.current, frameId, normalizedPlain, dir);
+        masterStoriesRef.current = nextStories;
+        setMasterStories(nextStories);
+        scheduleMasterPersist(masterPagesRef.current, nextStories, pageOverridesRef.current);
+        trackEvent("preview_confirm", {
+          tool: "document_studio",
+          mode: processingLanguage,
+          success: true,
+        });
+        setAlreadyClean(false);
+        setPreview({
+          document: result.document,
+          report: result.report,
+          beforePlain,
+        });
+        return;
+      }
+
       const currentJson = editor.getJSON() as DocNode;
       const beforePlain = extractPlainText(currentJson, dir === "ltr" ? "ltr" : "rtl");
       const result = normalizeDocumentNodes(currentJson, processingLanguage);
@@ -1712,7 +2062,7 @@ export default function DocumentStudioEditor({ fillWindow = false }: { fillWindo
 
   const handleRunAudit = () => {
     if (!editor) return;
-    const json = editor.getJSON() as DocNode;
+    const json = buildEffectiveAnalysisDoc(editor.getJSON() as DocNode);
     const context = createDocumentAnalysisContext(json, processingLanguage);
     const report = buildDocumentAuditReport(json, context, processingLanguage);
     setAuditReport(report);
@@ -1722,17 +2072,46 @@ export default function DocumentStudioEditor({ fillWindow = false }: { fillWindo
   };
 
   // Phase 1 Professional Usability (2026-08-09) — Find & Replace.
-  // Recomputes matches fresh from the live editor on every keystroke in
-  // the search box, matching document text at that moment (never a
-  // stale/cached position list). Selecting a match uses TipTap's own
-  // setTextSelection command — a native selection, giving the browser's
-  // real, built-in highlight for the current match, rather than a custom
-  // decoration overlay (keeping this to "TipTap commands only", per the
-  // explicit requirement).
-  const currentMatches = editor ? findAllRangesInEditor(editor, findQuery) : [];
+  // Supports both the active Default Master Writing Frame shared Story and
+  // the legacy/imported TipTap story seamlessly.
+  const findAllMasterStoryRanges = (text: string, query: string): Array<{ from: number; to: number }> => {
+    if (!query) return [];
+    const lowerText = text.toLowerCase();
+    const lowerQuery = query.toLowerCase();
+    const matches: Array<{ from: number; to: number }> = [];
+    let pos = 0;
+    while (pos <= lowerText.length - lowerQuery.length) {
+      const idx = lowerText.indexOf(lowerQuery, pos);
+      if (idx === -1) break;
+      matches.push({ from: idx, to: idx + query.length });
+      pos = idx + Math.max(1, query.length);
+    }
+    return matches;
+  };
+
+  const currentMatches = activeDefaultMasterWriting
+    ? findAllMasterStoryRanges(getMasterBoxStoryText(masterStories, activeDefaultMasterWriting.frame.id), findQuery)
+    : editor
+      ? findAllRangesInEditor(editor, findQuery)
+      : [];
 
   const handleFindQueryChange = (value: string) => {
     setFindQuery(value);
+    const defaultWriting = getActiveDefaultMasterWritingFrame(
+      masterPagesRef.current,
+      documentSettingsRef.current.page.doubleSided === true,
+    );
+    if (defaultWriting) {
+      const matches = findAllMasterStoryRanges(
+        getMasterBoxStoryText(masterStoriesRef.current, defaultWriting.frame.id),
+        value,
+      );
+      setCurrentMatchIndex(matches.length > 0 ? 0 : -1);
+      if (matches.length > 0) {
+        requestMasterStorySelection(defaultWriting.frame.id, matches[0].from, matches[0].to);
+      }
+      return;
+    }
     setCurrentMatchIndex(value ? 0 : -1);
     if (editor && value) {
       const matches = findAllRangesInEditor(editor, value);
@@ -1743,29 +2122,79 @@ export default function DocumentStudioEditor({ fillWindow = false }: { fillWindo
   };
 
   const handleFindNext = () => {
-    if (!editor || currentMatches.length === 0) return;
+    if (currentMatches.length === 0) return;
     const nextIndex = (currentMatchIndex + 1) % currentMatches.length;
     setCurrentMatchIndex(nextIndex);
+    const defaultWriting = getActiveDefaultMasterWritingFrame(
+      masterPagesRef.current,
+      documentSettingsRef.current.page.doubleSided === true,
+    );
+    if (defaultWriting) {
+      requestMasterStorySelection(defaultWriting.frame.id, currentMatches[nextIndex].from, currentMatches[nextIndex].to);
+      return;
+    }
+    if (!editor) return;
     editor.chain().focus().setTextSelection(currentMatches[nextIndex]).scrollIntoView().run();
   };
 
   const handleFindPrevious = () => {
-    if (!editor || currentMatches.length === 0) return;
+    if (currentMatches.length === 0) return;
     const prevIndex = (currentMatchIndex - 1 + currentMatches.length) % currentMatches.length;
     setCurrentMatchIndex(prevIndex);
+    const defaultWriting = getActiveDefaultMasterWritingFrame(
+      masterPagesRef.current,
+      documentSettingsRef.current.page.doubleSided === true,
+    );
+    if (defaultWriting) {
+      requestMasterStorySelection(defaultWriting.frame.id, currentMatches[prevIndex].from, currentMatches[prevIndex].to);
+      return;
+    }
+    if (!editor) return;
     editor.chain().focus().setTextSelection(currentMatches[prevIndex]).scrollIntoView().run();
   };
 
-  // Replaces only the CURRENT match — a real, targeted ProseMirror
-  // transaction (insertContentAt), automatically undoable via TipTap's
-  // built-in History extension, same as the Suggestion Review workflow's
-  // own apply mechanism. Never touches any other match.
-  // Batch 16D — Replace Current: preserves source run's marks (bold/italic/
-  // fontFamily/fontSize/underline) by using a direct ProseMirror transaction
-  // instead of insertContentAt (which applies editor defaults, not source marks).
+  // Replaces only the CURRENT match — undoable via Master Story history or TipTap History.
   const handleReplaceCurrent = () => {
-    if (!editor || currentMatches.length === 0 || currentMatchIndex < 0) return;
+    if (currentMatches.length === 0 || currentMatchIndex < 0) return;
     const range = currentMatches[currentMatchIndex];
+    const defaultWriting = getActiveDefaultMasterWritingFrame(
+      masterPagesRef.current,
+      documentSettingsRef.current.page.doubleSided === true,
+    );
+    if (defaultWriting) {
+      const frameId = defaultWriting.frame.id;
+      const liveText = getMasterBoxStoryText(masterStoriesRef.current, frameId);
+      if (
+        historyCoordinatorRef.current.recordMasterStoryEdit(
+          frameId,
+          {
+            fullText: liveText,
+            paragraphAligns: getMasterBoxParagraphAligns(masterStoriesRef.current, frameId),
+            start: range.from,
+            end: range.to,
+          },
+          undefined,
+          () => closeStoryHistoryGroupRef.current(),
+        )
+      ) {
+        setObjectHistoryVersion((v) => v + 1);
+      }
+      const nextText = liveText.slice(0, range.from) + replaceQuery + liveText.slice(range.to);
+      const nextStories = updateMasterBoxStoryText(masterStoriesRef.current, frameId, nextText, dir);
+      masterStoriesRef.current = nextStories;
+      setMasterStories(nextStories);
+      scheduleMasterPersist(masterPagesRef.current, nextStories, pageOverridesRef.current);
+      const refreshed = findAllMasterStoryRanges(nextText, findQuery);
+      const nextIdx = refreshed.length > 0 ? Math.min(currentMatchIndex, refreshed.length - 1) : -1;
+      setCurrentMatchIndex(nextIdx);
+      if (nextIdx >= 0) {
+        requestMasterStorySelection(frameId, refreshed[nextIdx].from, refreshed[nextIdx].to);
+      } else {
+        requestMasterStorySelection(frameId, range.from + replaceQuery.length, range.from + replaceQuery.length);
+      }
+      return;
+    }
+    if (!editor) return;
     // Get source marks from the node at this position.
     const node = editor.state.doc.nodeAt(range.from);
     const marks = node?.isText ? [...node.marks] : [];
@@ -1779,10 +2208,46 @@ export default function DocumentStudioEditor({ fillWindow = false }: { fillWindo
 
   // Batch 16D — Replace All: terminates even when replacement contains the
   // search query, by collecting ALL original matches ONCE (descending by
-  // position) and applying them in one transaction. Descending order prevents
-  // earlier replacements shifting later offsets. One transaction = one undo step.
+  // position) and applying them in one atomic edit / undo step.
   const handleReplaceAll = () => {
-    if (!editor || !findQuery) return;
+    if (!findQuery) return;
+    const defaultWriting = getActiveDefaultMasterWritingFrame(
+      masterPagesRef.current,
+      documentSettingsRef.current.page.doubleSided === true,
+    );
+    if (defaultWriting) {
+      const frameId = defaultWriting.frame.id;
+      const liveText = getMasterBoxStoryText(masterStoriesRef.current, frameId);
+      const matches = findAllMasterStoryRanges(liveText, findQuery);
+      if (!matches.length) return;
+      if (
+        historyCoordinatorRef.current.recordMasterStoryEdit(
+          frameId,
+          {
+            fullText: liveText,
+            paragraphAligns: getMasterBoxParagraphAligns(masterStoriesRef.current, frameId),
+            start: matches[0].from,
+            end: matches[0].to,
+          },
+          undefined,
+          () => closeStoryHistoryGroupRef.current(),
+        )
+      ) {
+        setObjectHistoryVersion((v) => v + 1);
+      }
+      let nextText = liveText;
+      for (let i = matches.length - 1; i >= 0; i -= 1) {
+        nextText = nextText.slice(0, matches[i].from) + replaceQuery + nextText.slice(matches[i].to);
+      }
+      const nextStories = updateMasterBoxStoryText(masterStoriesRef.current, frameId, nextText, dir);
+      masterStoriesRef.current = nextStories;
+      setMasterStories(nextStories);
+      scheduleMasterPersist(masterPagesRef.current, nextStories, pageOverridesRef.current);
+      setCurrentMatchIndex(-1);
+      requestMasterStorySelection(frameId, 0, 0);
+      return;
+    }
+    if (!editor) return;
     replaceAll(editor, findQuery, replaceQuery);
     setCurrentMatchIndex(-1);
   };
@@ -1901,22 +2366,56 @@ export default function DocumentStudioEditor({ fillWindow = false }: { fillWindo
   // document some other way) is safely skipped, never force-applied.
   const handleApplyAccepted = () => {
     if (!editor) return;
+    const defaultWriting = getActiveDefaultMasterWritingFrame(
+      masterPagesRef.current,
+      documentSettingsRef.current.page.doubleSided === true,
+    );
+    if (defaultWriting) {
+      const frameId = defaultWriting.frame.id;
+      const beforeText = getMasterBoxStoryText(masterStoriesRef.current, frameId);
+      let nextText = beforeText;
+      for (const suggestion of reviewState.accepted) {
+        const idx = nextText.indexOf(suggestion.originalText);
+        if (idx >= 0) {
+          nextText = nextText.slice(0, idx) + suggestion.suggestedText + nextText.slice(idx + suggestion.originalText.length);
+        }
+      }
+      if (nextText !== beforeText) {
+        const prevSel = masterStorySelectionByFrameRef.current[frameId] ?? { start: 0, end: 0 };
+        if (
+          historyCoordinatorRef.current.recordMasterStoryEdit(
+            frameId,
+            {
+              fullText: beforeText,
+              paragraphAligns: getMasterBoxParagraphAligns(masterStoriesRef.current, frameId),
+              start: prevSel.start,
+              end: prevSel.end,
+            },
+            undefined,
+            () => closeStoryHistoryGroupRef.current(),
+          )
+        ) {
+          setObjectHistoryVersion((v) => v + 1);
+        }
+        const nextStories = updateMasterBoxStoryText(masterStoriesRef.current, frameId, nextText, dir);
+        masterStoriesRef.current = nextStories;
+        setMasterStories(nextStories);
+        scheduleMasterPersist(masterPagesRef.current, nextStories, pageOverridesRef.current);
+      }
+      const finalJson = buildEffectiveAnalysisDoc(editor.getJSON() as DocNode);
+      const finalContext = createDocumentAnalysisContext(finalJson, processingLanguage);
+      setStats(buildDocumentStats(finalJson, finalContext));
+      setHealth(buildDocumentHealthReport(finalJson, finalContext));
+      setReviewState((prev) => refreshPendingSuggestions({ ...prev, accepted: [] }, generateDocumentSuggestions(finalJson, finalContext, glossaryRef.current)));
+      return;
+    }
     for (const suggestion of reviewState.accepted) {
       const range = findSuggestionRange(editor, suggestion.originalText);
       if (range) {
         editor.chain().focus().insertContentAt(range, suggestion.suggestedText).run();
       }
     }
-    // State Refresh Verification (2026-08-09): each insertContentAt above
-    // already triggers onUpdate (which itself calls setStats/setHealth/
-    // refreshPendingSuggestions), but that refresh runs against the
-    // state BEFORE `accepted` is cleared below, and the ordering of
-    // several rapid transactions vs this final state update is worth
-    // being explicit about rather than relying solely on React's
-    // batching. Recomputing directly here from the editor's final JSON
-    // guarantees stats/health reflect the truly-final document, and
-    // accepted is cleared in the same update.
-    const finalJson = editor.getJSON();
+    const finalJson = buildEffectiveAnalysisDoc(editor.getJSON() as DocNode);
     const finalContext = createDocumentAnalysisContext(finalJson, processingLanguage);
     setStats(buildDocumentStats(finalJson, finalContext));
     setHealth(buildDocumentHealthReport(finalJson, finalContext));
@@ -1926,7 +2425,7 @@ export default function DocumentStudioEditor({ fillWindow = false }: { fillWindo
   const handleCopy = async () => {
     if (!editor) return;
     try {
-      await navigator.clipboard.writeText(editorToPlainText(editor, dir));
+      await navigator.clipboard.writeText(getEffectiveDocumentPlainText());
       setCopied(true);
       setTimeout(() => setCopied(false), 2000);
     } catch {
@@ -1937,7 +2436,8 @@ export default function DocumentStudioEditor({ fillWindow = false }: { fillWindo
   const handleDownload = () => {
     trackEvent("tool_download", { tool: "document_studio", export_format: "txt", mode: processingLanguage, success: true });
     if (!editor) return;
-    const text = editorToPlainText(editor, dir);
+    void flushPendingMasterPersist();
+    const text = getEffectiveDocumentPlainText();
     // A leading BOM (U+FEFF) makes apps that guess a text file's encoding —
     // Word chief among them — reliably detect UTF-8 instead of guessing.
     // Without it, Word's "open this .txt file directly" path could mis-detect
@@ -1962,6 +2462,7 @@ export default function DocumentStudioEditor({ fillWindow = false }: { fillWindo
   const handleDownloadDocx = async () => {
     trackEvent("tool_download", { tool: "document_studio", export_format: "docx", mode: processingLanguage, success: true });
     if (!editor) return;
+    await flushPendingMasterPersist();
     try {
       const hasMaster = hasAnyMasterPageData(masterPagesRef.current) || hasAnyMasterStories(masterStoriesRef.current);
       const blob = await buildDocxBlob(
@@ -1987,6 +2488,7 @@ export default function DocumentStudioEditor({ fillWindow = false }: { fillWindo
     // Keep the guard across dialog close/reopen while fonts or native printing
     // are pending. afterprint signals completion, not that a PDF was saved.
     if (browserPrintPending.current) return;
+    await flushPendingMasterPersist();
     browserPrintPending.current = true;
     const finished = () => { browserPrintPending.current = false; };
     window.addEventListener("afterprint", finished, { once: true });
@@ -2003,6 +2505,7 @@ export default function DocumentStudioEditor({ fillWindow = false }: { fillWindo
         totalPages: Math.max(1, pageCount ?? minimumPagesRef.current),
         firstPageNumber: documentSettings.page.firstPageNumber,
         pageNumberStyle: documentSettings.page.pageNumberStyle,
+        typographicPreferences: documentSettings.typography.preferences,
       });
     };
     try { await printDocumentStudioAsync(printableFramesForBrowser(), documentSettings.runAround); }
@@ -2023,6 +2526,7 @@ export default function DocumentStudioEditor({ fillWindow = false }: { fillWindo
     trackEvent("tool_download", { tool: "document_studio", export_format: "pdf", mode: processingLanguage, success: true });
     if (!editor || pdfExportInFlight.current) return;
     pdfExportInFlight.current = true;
+    await flushPendingMasterPersist();
     setPdfError(null);
     setPdfRecoveryAvailable(false);
     setIsExportingPdf(true);
@@ -2270,8 +2774,48 @@ export default function DocumentStudioEditor({ fillWindow = false }: { fillWindo
     });
   };
 
+  const applySettingsWithMasterSync = useCallback(
+    (updater: (current: DocumentStudioSettings) => DocumentStudioSettings) => {
+      const prevSettings = documentSettingsRef.current;
+      const nextSettings = updater(prevSettings);
+      documentSettingsRef.current = nextSettings;
+      setDocumentSettings(nextSettings);
+      const synced = syncMasterPagesWithPageSetup(
+        masterPagesRef.current,
+        prevSettings,
+        nextSettings,
+        dirRef.current,
+      );
+      if (synced.changed) {
+        masterPagesRef.current = synced.masterPages;
+        setMasterPages(synced.masterPages);
+        let nextStories = masterStoriesRef.current;
+        for (const pair of synced.migratedStoryPairs) {
+          nextStories = migrateMasterBoxStoryId(nextStories, pair.from, pair.to);
+        }
+        if (nextStories !== masterStoriesRef.current) {
+          masterStoriesRef.current = nextStories;
+          setMasterStories(nextStories);
+        }
+        cancelPendingMasterPersist();
+        const library = libraryRef.current;
+        const id = activeDocumentIdRef.current;
+        if (library && id) {
+          void sessionWrites.current.write(() =>
+            library.updateDocument(id, {
+              masterPages: synced.masterPages,
+              masterStories: nextStories,
+              pageOverrides: pageOverridesRef.current,
+            }),
+          );
+        }
+      }
+    },
+    [cancelPendingMasterPersist],
+  );
+
   const handlePhysicalMarginChange = (edge: PhysicalMarginEdge, mm: number) => {
-    setDocumentSettings((current) => ({
+    applySettingsWithMasterSync((current) => ({
       ...current,
       page: {
         ...current.page,
@@ -2373,7 +2917,7 @@ export default function DocumentStudioEditor({ fillWindow = false }: { fillWindo
 
   const runEditHistory = (action: "undo" | "redo"): boolean => {
     if (noDocumentOpen || noDocumentOpenRef.current || !activeDocumentIdRef.current || transitionRef.current) return false;
-    const handled = historyCoordinatorRef.current[action]({
+    const adapters = {
       getStoryUndoDepth: () => (editor && !editor.isDestroyed ? undoDepth(editor.state) : 0),
       getStoryRedoDepth: () => (editor && !editor.isDestroyed ? redoDepth(editor.state) : 0),
       undoStory: () => {
@@ -2401,11 +2945,11 @@ export default function DocumentStudioEditor({ fillWindow = false }: { fillWindo
       closeStoryHistoryGroup,
       getFrames: () => framesRef.current,
       getSelectedIds: () => selectedFrameIdsRef.current,
-      restoreFrames: (nextFrames, nextSelection) => {
+      restoreFrames: (nextFrames: StudioFrame[], nextSelection: string[] | null) => {
         changeFrames(nextFrames, "restore");
         if (nextSelection !== null) setSelectedFrameIds(nextSelection);
       },
-      getFrameSnapshot: (frameId) => {
+      getFrameSnapshot: (frameId: string) => {
         const mounted = frameControlsRef.current.get(frameId);
         if (mounted) return mounted.getSnapshot();
         const frame = framesRef.current.find((f) => f.id === frameId);
@@ -2418,7 +2962,7 @@ export default function DocumentStudioEditor({ fillWindow = false }: { fillWindo
           end: frame.text.length,
         };
       },
-      applyFrameSnapshot: (frameId, snap) => {
+      applyFrameSnapshot: (frameId: string, snap: FrameAlignSnapshot) => {
         const mounted = frameControlsRef.current.get(frameId);
         if (mounted) {
           mounted.applySnapshot(snap);
@@ -2434,7 +2978,39 @@ export default function DocumentStudioEditor({ fillWindow = false }: { fillWindo
           return next;
         }), "restore");
       },
-    });
+      getMasterStorySnapshot: (masterFrameId: string): MasterStoryHistorySnapshot | null => {
+        const fullText = getMasterBoxStoryText(masterStoriesRef.current, masterFrameId);
+        const sel = masterStorySelectionByFrameRef.current[masterFrameId] ?? {
+          start: fullText.length,
+          end: fullText.length,
+        };
+        return {
+          fullText,
+          paragraphAligns: getMasterBoxParagraphAligns(masterStoriesRef.current, masterFrameId),
+          start: Math.max(0, Math.min(sel.start, fullText.length)),
+          end: Math.max(0, Math.min(sel.end, fullText.length)),
+        };
+      },
+      applyMasterStorySnapshot: (masterFrameId: string, snap: MasterStoryHistorySnapshot) => {
+        const nextStories = restoreMasterBoxStoryState(
+          masterStoriesRef.current,
+          masterFrameId,
+          snap.fullText,
+          snap.paragraphAligns,
+          dirRef.current,
+        );
+        masterStoriesRef.current = nextStories;
+        setMasterStories(nextStories);
+        scheduleMasterPersist(masterPagesRef.current, nextStories, pageOverridesRef.current);
+        requestMasterStorySelection(masterFrameId, snap.start, snap.end);
+      },
+    };
+    const activeEl = typeof document !== "undefined" ? document.activeElement : null;
+    const activeMasterHost = activeEl?.closest?.("[data-studio-master-overlay] [data-studio-master-frame-id]");
+    const activeMasterId = activeMasterHost?.getAttribute("data-studio-master-frame-id") ?? null;
+    const handled = activeMasterId
+      ? historyCoordinatorRef.current[action === "undo" ? "undoMasterStory" : "redoMasterStory"](activeMasterId, adapters)
+      : historyCoordinatorRef.current[action](adapters);
     if (handled) setObjectHistoryVersion((version) => version + 1);
     return handled;
   };
@@ -2512,6 +3088,7 @@ export default function DocumentStudioEditor({ fillWindow = false }: { fillWindo
     nextMasterStories: DocumentMasterStories,
     nextPageOverrides: DocumentPageOverrides,
   ) => {
+    cancelPendingMasterPersist();
     const library = libraryRef.current;
     const id = activeDocumentIdRef.current;
     if (!library || !id) return;
@@ -2522,7 +3099,7 @@ export default function DocumentStudioEditor({ fillWindow = false }: { fillWindo
         pageOverrides: nextPageOverrides,
       }),
     );
-  }, []);
+  }, [cancelPendingMasterPersist]);
 
   /**
    * Highest-Priority Phase 2 Invariant:
@@ -2563,12 +3140,14 @@ export default function DocumentStudioEditor({ fillWindow = false }: { fillWindo
   );
 
   const toggleMasterMode = useCallback(() => {
+    void flushPendingMasterPersist();
     formattingSafety.current?.invalidate();
     setSelectedFrameIds([]);
     setSelectedMasterFrameIds([]);
     setSelectedMasterInstance(null);
     setMasterContextMenu(null);
     setObjectDialogTarget(null);
+    setMasterActionNotice(null);
     setEditingMaster((prev) => {
       const next = !prev;
       if (next) {
@@ -2584,7 +3163,7 @@ export default function DocumentStudioEditor({ fillWindow = false }: { fillWindo
       }
       return next;
     });
-  }, [editor]);
+  }, [editor, flushPendingMasterPersist]);
 
   const changeMasterFrames = useCallback((side: MasterPageSide, nextFrames: MasterFrame[]) => {
     const prev = masterPagesRef.current;
@@ -2642,8 +3221,118 @@ export default function DocumentStudioEditor({ fillWindow = false }: { fillWindo
     const nextStories = updateMasterBoxStoryText(masterStoriesRef.current, masterFrameId, fullText, dirRef.current);
     masterStoriesRef.current = nextStories;
     setMasterStories(nextStories);
-    persistMasterStateNow(masterPagesRef.current, nextStories, pageOverridesRef.current);
-  }, [persistMasterStateNow]);
+    setMasterActionNotice(null);
+    scheduleMasterPersist(masterPagesRef.current, nextStories, pageOverridesRef.current);
+  }, [scheduleMasterPersist]);
+
+  const changeMasterBoxStoryStyle = useCallback(
+    (
+      side: MasterPageSide,
+      masterFrameId: string,
+      pageStartParagraphIndex: number,
+      patch: MasterFrameStylePatch,
+    ) => {
+      let nextMasterPages = masterPagesRef.current;
+      let nextStories = masterStoriesRef.current;
+
+      const hasFrameLevelStyle =
+        patch.typography !== undefined ||
+        "textColor" in patch ||
+        patch.textAlign !== undefined;
+      if (hasFrameLevelStyle) {
+        const sideFrames = nextMasterPages[side]?.frames ?? [];
+        const updatedFrames = sideFrames.map((frame) => {
+          if (frame.id !== masterFrameId) return frame;
+          const nextFrame: MasterFrame = { ...frame };
+          if (patch.typography !== undefined) nextFrame.typography = { ...patch.typography };
+          if ("textColor" in patch) {
+            if (patch.textColor) nextFrame.textColor = patch.textColor;
+            else delete nextFrame.textColor;
+          }
+          if (patch.textAlign !== undefined) {
+            if (patch.textAlign) nextFrame.textAlign = patch.textAlign;
+            else delete nextFrame.textAlign;
+          }
+          return nextFrame;
+        });
+        nextMasterPages = {
+          ...nextMasterPages,
+          [side]: { frames: updatedFrames },
+        };
+        masterPagesRef.current = nextMasterPages;
+        setMasterPages(nextMasterPages);
+      }
+
+      if (patch.typography !== undefined || "textColor" in patch) {
+        nextStories = updateMasterBoxStoryFormatting(
+          nextStories,
+          masterFrameId,
+          {
+            typography: patch.typography,
+            textColor: patch.textColor,
+            hasTextColor: "textColor" in patch,
+          },
+          dirRef.current,
+        );
+      }
+
+      if (patch.paragraphAligns !== undefined) {
+        nextStories = updateMasterBoxStoryParagraphAligns(
+          nextStories,
+          masterFrameId,
+          pageStartParagraphIndex,
+          patch.paragraphAligns,
+          dirRef.current,
+        );
+      }
+
+      if (nextStories !== masterStoriesRef.current) {
+        masterStoriesRef.current = nextStories;
+        setMasterStories(nextStories);
+      }
+
+      scheduleMasterPersist(nextMasterPages, nextStories, pageOverridesRef.current);
+    },
+    [scheduleMasterPersist],
+  );
+
+  const handleMasterStoryHistoryRecord = useCallback(
+    (masterFrameId: string, before: MasterStoryHistorySnapshot, options?: FrameRememberOptions) => {
+      if (
+        historyCoordinatorRef.current.recordMasterStoryEdit(
+          masterFrameId,
+          before,
+          options,
+          () => closeStoryHistoryGroupRef.current(),
+        )
+      ) {
+        setObjectHistoryVersion((v) => v + 1);
+      }
+    },
+    [],
+  );
+
+  const handleMasterStoryHistoryCloseGroup = useCallback((masterFrameId: string) => {
+    historyCoordinatorRef.current.closeMasterStoryGroup(masterFrameId);
+  }, []);
+
+  const handleMasterStoryBlur = useCallback(() => {
+    void flushPendingMasterPersist();
+  }, [flushPendingMasterPersist]);
+
+  const handleMasterStorySelectionChange = useCallback((masterFrameId: string, start: number, end: number) => {
+    masterStorySelectionByFrameRef.current[masterFrameId] = { start, end };
+  }, []);
+
+  const handleVisiblePageChange = useCallback(
+    (nextPage: number) => {
+      if (nextPage !== visiblePageRef.current) {
+        void flushPendingMasterPersist();
+      }
+      setVisiblePage(nextPage);
+    },
+    [flushPendingMasterPersist],
+  );
 
   const handleDeleteMasterSide = useCallback((side: MasterPageSide) => {
     const guard = guardMasterSideDeletion(masterPagesRef.current, side, masterStoriesRef.current);
@@ -2962,20 +3651,57 @@ export default function DocumentStudioEditor({ fillWindow = false }: { fillWindo
     insertDocumentBreak(editor, { type: "sectionBreak", attrs: { type } });
   };
 
-  const hasUnsavedChanges = !noDocumentOpen && (pendingMetadataWrites > 0 || saveStatus === "saving" || saveStatus === "error" || (editingTitle && documentTitle !== documentTitleRef.current) || (storageDurability === "memory" && !isEditorEmpty));
+  const hasUnsavedChanges = !noDocumentOpen && (pendingMetadataWrites > 0 || pendingMasterPersistRef.current !== null || saveStatus === "saving" || saveStatus === "error" || (editingTitle && documentTitle !== documentTitleRef.current) || (storageDurability === "memory" && (!isEditorEmpty || hasAnyMasterStories(masterStories))));
   const exitToHome = async () => {
     if (await transitionDocument(async()=>{router.push("/");})) setExitConfirmOpen(false);
   };
   const availableWithoutDocument = (id:MenuActionId) => id === "file.new" || id === "file.open" || id === "file.exit" || id.startsWith("help.") || id.startsWith("window.document:");
+  const MASTER_UNSUPPORTED_INSERT_ACTIONS = new Set<MenuActionId>([
+    "insert.table",
+    "insert.textToTable",
+    "insert.tableToText",
+    "insert.splitTable",
+    "insert.pageBreak",
+    "insert.sectionBreakNextPage",
+    "insert.sectionBreakContinuous",
+    "insert.link",
+  ]);
+  const showMasterUnsupportedNotice = (id: MenuActionId) => {
+    const msg =
+      id === "insert.image"
+        ? isUr
+          ? "ماسٹر ٹیکسٹ فریم میں ان لائن تصویر کی جگہ Picture Box ٹول یا File → Import Picture استعمال کریں۔"
+          : "Inline images are not supported inside Master Text Frames. Use the Picture Box tool or File → Import Picture instead."
+        : isUr
+          ? "یہ کمانڈ (ٹیبل، بریک یا لنک) ماسٹر ٹیکسٹ فریم میں دستیاب نہیں۔"
+          : "Tables, breaks, and hyperlinks are not yet supported inside Master Text Frames.";
+    setMasterActionNotice(msg);
+  };
   const handleMenuAction = (id: MenuActionId) => {
     if(noDocumentOpen && !availableWithoutDocument(id)) return;
     if (transitionRef.current) return;
+    const defaultWritingActive = Boolean(
+      getActiveDefaultMasterWritingFrame(
+        masterPagesRef.current,
+        documentSettingsRef.current.page.doubleSided === true,
+      ),
+    );
     // Picture import is not a text-box formatting command. Open the chooser
     // before the formatting guard so a selected picture box cannot toast.
     // Insert > Picture fills a selected picture box, as in InPage; at a
-    // text caret it keeps the inline image insertion.
+    // text caret it keeps the inline image insertion (disabled when the
+    // default opaque Master Writing Frame covers TipTap).
     if (id === "file.importPicture") { openPictureChooser(); return; }
-    if (id === "insert.image") { selectedPictureBox ? openPictureChooser() : imageInputRef.current?.click(); return; }
+    if (id === "insert.image") {
+      if (selectedPictureBox) { openPictureChooser(); return; }
+      if (defaultWritingActive) { showMasterUnsupportedNotice(id); return; }
+      imageInputRef.current?.click();
+      return;
+    }
+    if (defaultWritingActive && MASTER_UNSUPPORTED_INSERT_ACTIONS.has(id)) {
+      showMasterUnsupportedNotice(id);
+      return;
+    }
     const frameAlignAction = ["format.alignLeft", "format.alignCenter", "format.alignRight", "format.alignJustify"].includes(id) && editor && hasEditableFormattingFrame(editor.view.dom);
     const singleLineInlineAction = ["format.bold", "format.italic", "format.underline"].includes(id) && editor && hasEditableSingleLineFormattingFrame(editor.view.dom);
     if (id.startsWith("format.") && !frameAlignAction && !singleLineInlineAction && formattingSafety.current && !formattingSafety.current.canFormat()) return;
@@ -2985,9 +3711,20 @@ export default function DocumentStudioEditor({ fillWindow = false }: { fillWindo
     if (id === "window.page") {
       // Activate the existing Page workspace, not the Single Pages view mode.
       setLibraryOpen(false);
+      const defaultWriting = getActiveDefaultMasterWritingFrame(
+        masterPagesRef.current,
+        documentSettingsRef.current.page.doubleSided === true,
+      );
       const scroller = editor?.view.dom.closest<HTMLElement>("[data-studio-scroller]");
-      if (canvasToolRef.current === "text") editor?.commands.focus(undefined, { scrollIntoView: false });
-      else if (scroller) { scroller.tabIndex = -1; scroller.focus({ preventScroll: true }); }
+      if (canvasToolRef.current === "text" && defaultWriting) {
+        const prevSel = masterStorySelectionByFrameRef.current[defaultWriting.frame.id] ?? { start: 0, end: 0 };
+        requestMasterStorySelection(defaultWriting.frame.id, prevSel.start, prevSel.end, true);
+      } else if (canvasToolRef.current === "text") {
+        editor?.commands.focus(undefined, { scrollIntoView: false });
+      } else if (scroller) {
+        scroller.tabIndex = -1;
+        scroller.focus({ preventScroll: true });
+      }
       return;
     }
     if (id === "edit.selectAll" && canvasTool === "select") {
@@ -2997,7 +3734,10 @@ export default function DocumentStudioEditor({ fillWindow = false }: { fillWindo
     if (id === "edit.undo") { runEditHistory("undo"); return; }
     if (id === "edit.redo") { runEditHistory("redo"); return; }
     dispatchDocumentMenuAction(id, editor, {
-      saveAs: () => setQpgSaveAsOpen(true),
+      saveAs: () => {
+        void flushPendingMasterPersist();
+        setQpgSaveAsOpen(true);
+      },
       save: () => {
         setSaveStatus("saving");
         void persistActiveNow().then(() => setSaveStatus("saved"), () => setSaveStatus("error"));
@@ -3055,6 +3795,53 @@ export default function DocumentStudioEditor({ fillWindow = false }: { fillWindo
           setSelectedFrameIds(clones.map((f) => f.id));
           return;
         }
+        if (!editingMaster) {
+          const defaultWriting = getActiveDefaultMasterWritingFrame(
+            masterPagesRef.current,
+            documentSettingsRef.current.page.doubleSided === true,
+          );
+          if (defaultWriting) {
+            const frameId = defaultWriting.frame.id;
+            const prevText = getMasterBoxStoryText(masterStoriesRef.current, frameId);
+            const sel = masterStorySelectionByFrameRef.current[frameId];
+            const hasSel = Boolean(sel && sel.end > sel.start);
+            if (action === "clear") {
+              if (!prevText.length) return;
+              if (hasSel && sel && !(sel.start === 0 && sel.end >= prevText.length)) {
+                handleMasterStoryHistoryRecord(frameId, {
+                  fullText: prevText,
+                  paragraphAligns: getMasterBoxParagraphAligns(masterStoriesRef.current, frameId),
+                  start: sel.start,
+                  end: sel.end,
+                });
+                const nextText = prevText.slice(0, sel.start) + prevText.slice(sel.end);
+                changeMasterBoxStoryText(frameId, nextText);
+                requestMasterStorySelection(frameId, sel.start, sel.start);
+              } else {
+                handleClearText();
+              }
+              return;
+            }
+            if ((action === "copy" || action === "cut") && hasSel && sel) {
+              const selectedText = prevText.slice(sel.start, sel.end);
+              if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+                void navigator.clipboard.writeText(selectedText).catch(() => {});
+              }
+              if (action === "cut") {
+                handleMasterStoryHistoryRecord(frameId, {
+                  fullText: prevText,
+                  paragraphAligns: getMasterBoxParagraphAligns(masterStoriesRef.current, frameId),
+                  start: sel.start,
+                  end: sel.end,
+                });
+                const nextText = prevText.slice(0, sel.start) + prevText.slice(sel.end);
+                changeMasterBoxStoryText(frameId, nextText);
+                requestMasterStorySelection(frameId, sel.start, sel.start);
+              }
+              return;
+            }
+          }
+        }
         textMenuActions.current?.run(action);
       },
       newDocument: handleNewDocument,
@@ -3070,6 +3857,7 @@ export default function DocumentStudioEditor({ fillWindow = false }: { fillWindo
         void handleDownloadPdf();
       },
       print: () => {
+        void flushPendingMasterPersist();
         const printFrames =
           hasAnyMasterPageData(masterPagesRef.current) || hasAnyMasterStories(masterStoriesRef.current)
             ? materializeDocumentFramesForPages({
@@ -3081,6 +3869,7 @@ export default function DocumentStudioEditor({ fillWindow = false }: { fillWindo
                 totalPages: Math.max(1, pageCount ?? minimumPagesRef.current),
                 firstPageNumber: documentSettings.page.firstPageNumber,
                 pageNumberStyle: documentSettings.page.pageNumberStyle,
+                typographicPreferences: documentSettings.typography.preferences,
               })
             : framesRef.current;
         void printDocumentStudioAsync(printFrames, documentSettings.runAround).catch(error => setPdfError(error instanceof Error ? error.message : GENERIC_PDF_EXPORT_ERROR));
@@ -3165,7 +3954,24 @@ export default function DocumentStudioEditor({ fillWindow = false }: { fillWindo
   if (!editingMaster) {
     disabledIds.add("edit.deletePage");
   }
-  if (!hasObjectSelection && (!editor || editor.state.selection.empty)) (["edit.cut", "edit.copy", "edit.clear"] as MenuActionId[]).forEach(id => disabledIds.add(id));
+  if (activeDefaultMasterWriting) {
+    MASTER_UNSUPPORTED_INSERT_ACTIONS.forEach((id) => disabledIds.add(id));
+    if (!selectedPictureBox) disabledIds.add("insert.image");
+  }
+  const activeMasterStoryText = activeDefaultMasterWriting
+    ? getMasterBoxStoryText(masterStories, activeDefaultMasterWriting.frame.id)
+    : "";
+  const activeMasterStorySel = activeDefaultMasterWriting
+    ? masterStorySelectionByFrameRef.current[activeDefaultMasterWriting.frame.id]
+    : undefined;
+  const hasMasterStorySelection = Boolean(activeMasterStorySel && activeMasterStorySel.end > activeMasterStorySel.start);
+  const hasMasterStoryClearable = !editingMaster && activeMasterStoryText.length > 0;
+  if (!hasObjectSelection && !hasMasterStorySelection && (!editor || editor.state.selection.empty)) {
+    (["edit.cut", "edit.copy"] as MenuActionId[]).forEach(id => disabledIds.add(id));
+  }
+  if (!hasObjectSelection && !hasMasterStoryClearable && (!editor || editor.state.selection.empty)) {
+    disabledIds.add("edit.clear");
+  }
   if (!editor?.isActive("image")) (["format.image.left", "format.image.center", "format.image.right", "format.image.wrap", "format.image.break", "format.image.alt", "format.image.delete"] as MenuActionId[]).forEach(id => disabledIds.add(id));
   if (isExportingPdf) disabledIds.add("file.downloadPdf");
   if (isImporting) disabledIds.add("file.upload");
@@ -3307,10 +4113,20 @@ export default function DocumentStudioEditor({ fillWindow = false }: { fillWindo
   useEffect(() => {
     if (switchingDocument || !pendingStartFocusRef.current || !editor || editor.isDestroyed) return;
     if (editor.view.dom.closest("[inert]")) return;
+    const defaultWriting = getActiveDefaultMasterWritingFrame(
+      masterPagesRef.current,
+      documentSettingsRef.current.page.doubleSided === true,
+    );
+    if (defaultWriting) {
+      pendingStartFocusRef.current = false;
+      editor.commands.blur();
+      requestMasterStorySelection(defaultWriting.frame.id, 0, 0, true);
+      return;
+    }
     if (!editor.isEditable || editor.view.dom.getAttribute("contenteditable") !== "true") return;
     pendingStartFocusRef.current = false;
     placeStoryCaretAtStart(editor);
-  }, [switchingDocument, editor]);
+  }, [switchingDocument, editor, requestMasterStorySelection]);
 
   const onZoomPercentChange = useCallback((percent: number) => {
     setZoomPercent((prev) => (prev === percent ? prev : percent));
@@ -3343,6 +4159,7 @@ export default function DocumentStudioEditor({ fillWindow = false }: { fillWindo
     <div data-studio-root="true" inert={switchingDocument || undefined} aria-busy={switchingDocument || undefined} className={fillWindow ? "flex h-full min-h-0 w-full flex-1 flex-col" : "mx-auto w-full max-w-[1680px] px-2 sm:px-3 lg:px-4"}>
       <CustomKeyboardDialog open={customKeyboardOpen} initial={kb.customLayout} baseLayouts={baseKeyboardLayouts} onSave={(layout) => { kb.setCustomLayout(layout); kb.setLayoutId("custom"); setCustomKeyboardOpen(false); }} onClose={() => setCustomKeyboardOpen(false)} />
       {formattingNotice > 0 ? <div role="alert" data-studio-formatting-notice style={{ position:"fixed", bottom:30, left:32, right:24, zIndex:10000, padding:8, background:"#ffffe1", color:"#000", border:"1px solid #808080", fontSize:13 }} dir={uiLanguage === "ur" ? "rtl" : "ltr"}>{formattingSafetyMessage(uiLanguage === "ur")} <button type="button" aria-label="Dismiss formatting message" onClick={()=>{ formattingSafety.current?.invalidate(); setFormattingNotice(0); }}>×</button></div> : null}
+      {masterActionNotice ? <div role="status" data-studio-master-action-notice="true" style={{ position:"fixed", bottom:30, left:32, right:24, zIndex:10000, padding:8, background:"#ffffe1", color:"#000", border:"1px solid #808080", fontSize:13 }} dir={uiLanguage === "ur" ? "rtl" : "ltr"}>{masterActionNotice} <button type="button" aria-label="Dismiss message" onClick={() => setMasterActionNotice(null)}>×</button></div> : null}
       {jameelFace ? <style data-studio-jameel-face="true">{studioJameelFontFaceCss()}</style> : null}
       {onDemandFaces ? <style data-studio-on-demand-faces="true">{onDemandFaces}</style> : null}
       {inpageError ? <p role="alert" data-studio-import-error="true" dir="ltr" className="m-2 rounded border border-red-300 bg-red-50 p-3 text-sm text-red-800">{inpageError}</p> : null}
@@ -3888,7 +4705,7 @@ export default function DocumentStudioEditor({ fillWindow = false }: { fillWindo
           gutter={columnGutterMm}
           onClose={() => {setPageSetupOpen(false);restoreEditorFocus(editor);}}
           onApply={(values: StudioPageSetupValues) => {
-            setDocumentSettings(current => ({
+            applySettingsWithMasterSync((current) => ({
               ...current,
               page: {
                 ...current.page,
@@ -3908,7 +4725,16 @@ export default function DocumentStudioEditor({ fillWindow = false }: { fillWindo
             setColumnCount(values.columns);
             setColumnGutterMm(values.gutter);
             setPageSetupOpen(false);
-            restoreEditorFocus(editor);
+            const defaultWriting = getActiveDefaultMasterWritingFrame(
+              masterPagesRef.current,
+              values.doubleSided === true,
+            );
+            if (defaultWriting) {
+              const prevSel = masterStorySelectionByFrameRef.current[defaultWriting.frame.id] ?? { start: 0, end: 0 };
+              requestMasterStorySelection(defaultWriting.frame.id, prevSel.start, prevSel.end, true);
+            } else {
+              restoreEditorFocus(editor);
+            }
           }}
         />
       ) : null}
@@ -4220,7 +5046,7 @@ export default function DocumentStudioEditor({ fillWindow = false }: { fillWindo
             onLoadExample={handleLoadExample}
             onWrapperClick={handleWrapperClick}
             onPageCountChange={setPageCount}
-            onVisiblePageChange={setVisiblePage}
+            onVisiblePageChange={handleVisiblePageChange}
             onZoomPercentChange={onZoomPercentChange}
             onZoomChange={setZoom}
             columnCount={columnCount}
@@ -4249,6 +5075,12 @@ export default function DocumentStudioEditor({ fillWindow = false }: { fillWindo
             derivedMasterFlowPages={derivedMasterFlowPages}
             onMasterFramesChange={changeMasterFrames}
             onMasterBoxStoryTextChange={changeMasterBoxStoryText}
+            onMasterBoxStoryStyleChange={changeMasterBoxStoryStyle}
+            onMasterStoryHistoryRecord={handleMasterStoryHistoryRecord}
+            onMasterStoryHistoryCloseGroup={handleMasterStoryHistoryCloseGroup}
+            onMasterStoryBlur={handleMasterStoryBlur}
+            masterStorySelectionRequest={masterStorySelectionRequest}
+            onMasterStorySelectionChange={handleMasterStorySelectionChange}
             onDeleteMasterSide={handleDeleteMasterSide}
             onMasterNumberScriptChange={changeMasterNumberScript}
             canMigrateLegacyHeaderFooter={canMigrateLegacyHeaderFooter}

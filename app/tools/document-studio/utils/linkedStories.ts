@@ -130,6 +130,15 @@ export function getMasterBoxStoryText(
   return story ? linkedStoryPlainText(story) : "";
 }
 
+export function getMasterBoxParagraphAligns(
+  stories: DocumentMasterStories,
+  masterFrameId: string,
+): (ParagraphAlign | undefined)[] | undefined {
+  const story = stories.masterBoxStories[masterFrameId];
+  if (!story || !story.paragraphs.some((p) => p.align !== undefined)) return undefined;
+  return story.paragraphs.map((p) => p.align);
+}
+
 /**
  * Updates the ONE shared continuous story for a Multi-Line Master Object (`masterFrameId`).
  * Other Master Objects remain completely untouched.
@@ -152,6 +161,141 @@ export function updateMasterBoxStoryText(
     masterBoxStories: {
       ...stories.masterBoxStories,
       [masterFrameId]: nextStory,
+    },
+  };
+}
+
+/**
+ * Applies per-paragraph alignments for a contiguous slice of paragraphs inside
+ * `masterBoxStories[masterFrameId]` without mutating other pages' paragraphs.
+ */
+export function updateMasterBoxStoryParagraphAligns(
+  stories: DocumentMasterStories,
+  masterFrameId: string,
+  startParagraphIndex: number,
+  sliceAligns: readonly (ParagraphAlign | undefined)[] | null,
+  dir: "rtl" | "ltr" = "rtl",
+): DocumentMasterStories {
+  const existing = stories.masterBoxStories[masterFrameId] ?? createEmptyLinkedStory(masterFrameId, dir);
+  const nextParagraphs = existing.paragraphs.map((p) => ({ ...p }));
+  if (sliceAligns === null) {
+    for (let i = 0; i < nextParagraphs.length; i += 1) {
+      delete nextParagraphs[i].align;
+    }
+  } else {
+    const start = Math.max(0, Math.floor(startParagraphIndex) || 0);
+    for (let offset = 0; offset < sliceAligns.length; offset += 1) {
+      const idx = start + offset;
+      if (idx >= nextParagraphs.length) break;
+      const align = sliceAligns[offset];
+      if (align) nextParagraphs[idx].align = align;
+      else delete nextParagraphs[idx].align;
+    }
+  }
+  return {
+    ...stories,
+    masterBoxStories: {
+      ...stories.masterBoxStories,
+      [masterFrameId]: {
+        ...existing,
+        id: masterFrameId,
+        paragraphs: nextParagraphs,
+      },
+    },
+  };
+}
+
+/**
+ * Updates shared story-level formatting metadata (`typography`, `textColor`)
+ * alongside the MasterFrame definition so save/reload and exports stay aligned.
+ */
+export function updateMasterBoxStoryFormatting(
+  stories: DocumentMasterStories,
+  masterFrameId: string,
+  patch: {
+    typography?: DocumentStudioSettings["typography"];
+    textColor?: string | undefined;
+    hasTextColor?: boolean;
+  },
+  dir: "rtl" | "ltr" = "rtl",
+): DocumentMasterStories {
+  const existing = stories.masterBoxStories[masterFrameId] ?? createEmptyLinkedStory(masterFrameId, dir);
+  const nextStory: LinkedStory = { ...existing, id: masterFrameId };
+  if (patch.typography !== undefined) {
+    nextStory.typography = { ...patch.typography };
+  }
+  if (patch.hasTextColor) {
+    if (patch.textColor) nextStory.textColor = patch.textColor;
+    else delete nextStory.textColor;
+  }
+  return {
+    ...stories,
+    masterBoxStories: {
+      ...stories.masterBoxStories,
+      [masterFrameId]: nextStory,
+    },
+  };
+}
+
+/**
+ * Restores both text and per-paragraph alignments for `masterFrameId` atomically
+ * (used by Master Story Undo/Redo).
+ */
+export function restoreMasterBoxStoryState(
+  stories: DocumentMasterStories,
+  masterFrameId: string,
+  fullText: string,
+  paragraphAligns: readonly (ParagraphAlign | undefined)[] | undefined,
+  dir: "rtl" | "ltr" = "rtl",
+): DocumentMasterStories {
+  const existing = stories.masterBoxStories[masterFrameId] ?? createEmptyLinkedStory(masterFrameId, dir);
+  const lines = fullText.split("\n");
+  const paragraphs: StoryParagraph[] = lines.map((line, index) => {
+    const prev = existing.paragraphs[index];
+    const align = paragraphAligns ? paragraphAligns[index] : undefined;
+    return {
+      text: line,
+      ...(align ? { align } : {}),
+      dir: prev?.dir ?? dir,
+      ...(prev?.format ? { format: prev.format } : {}),
+    };
+  });
+  return {
+    ...stories,
+    masterBoxStories: {
+      ...stories.masterBoxStories,
+      [masterFrameId]: {
+        ...existing,
+        id: masterFrameId,
+        paragraphs,
+      },
+    },
+  };
+}
+
+/**
+ * Copies a non-empty Master Box Story from `fromId` to `toId` when `toId` has
+ * no text yet (used when toggling Single <-> Double Sided in Page Setup).
+ */
+export function migrateMasterBoxStoryId(
+  stories: DocumentMasterStories,
+  fromId: string,
+  toId: string,
+): DocumentMasterStories {
+  if (fromId === toId) return stories;
+  const source = stories.masterBoxStories[fromId];
+  if (!source || !linkedStoryPlainText(source).length) return stories;
+  const target = stories.masterBoxStories[toId];
+  if (target && linkedStoryPlainText(target).length > 0) return stories;
+  return {
+    ...stories,
+    masterBoxStories: {
+      ...stories.masterBoxStories,
+      [toId]: {
+        ...source,
+        id: toId,
+        paragraphs: source.paragraphs.map((p) => ({ ...p })),
+      },
     },
   };
 }
