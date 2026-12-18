@@ -3,7 +3,7 @@
 import { useEffect, useState } from "react";
 import { useMovableStudioDialog } from "./useMovableStudioDialog";
 import { defaultDocumentSettings, type DocumentStudioSettings } from "../utils/documentSettings";
-import { clampMarginMm, resolvePageDimensions, type PageOrientation, type PageSizeId } from "../utils/pageLayout";
+import { clampMarginMm, INPAGE_DEFAULT_MARGIN_MM, resolvePageDimensions, type PageOrientation, type PageSizeId } from "../utils/pageLayout";
 import type { DocNode } from "../utils/extractPlainText";
 
 export type NewDocumentDraft = {
@@ -31,10 +31,10 @@ export function defaultNewDocumentDraft(): NewDocumentDraft {
     size: "a4",
     orientation: "portrait",
     pages: 1,
-    top: 12.7,
-    bottom: 12.7,
-    left: 12.7,
-    right: 12.7,
+    top: INPAGE_DEFAULT_MARGIN_MM,
+    bottom: INPAGE_DEFAULT_MARGIN_MM,
+    left: INPAGE_DEFAULT_MARGIN_MM,
+    right: INPAGE_DEFAULT_MARGIN_MM,
     columns: 1,
     gutter: STUDIO_DEFAULT_GUTTER_MM,
     direction: "rtl",
@@ -53,6 +53,8 @@ export function settingsFromNewDocument(draft: NewDocumentDraft): DocumentStudio
     page: {
       size: draft.size,
       orientation: draft.orientation,
+      doubleSided: draft.doubleSided === true,
+      automaticTextBox: draft.automaticTextBox !== false,
       margins: {
         preset: "custom",
         topMm: clampMarginMm(draft.top),
@@ -131,7 +133,7 @@ function readSavedDraft(): NewDocumentDraft {
       direction,
       automaticTextBox: parsed.automaticTextBox !== false,
       doubleSided: parsed.doubleSided === true,
-      facingPages: false,
+      facingPages: parsed.facingPages === true,
     };
   } catch {
     return defaultNewDocumentDraft();

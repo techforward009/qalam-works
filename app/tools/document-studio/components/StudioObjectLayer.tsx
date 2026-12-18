@@ -13,7 +13,7 @@ import { firstLineRunAt } from "../extensions/FirstLineLayout";
 import { StudioTextFrame, type StudioFrameHistoryBridge } from "./StudioTextFrame";
 import { wrappingFramesForTarget, type RunAroundCompositionSettings } from "../utils/runAround";
 import { runAroundFrameExclusionsPx, type RunAroundRect } from "../utils/runAroundFlow";
-import { defaultDocumentSettings, type DocumentStudioSettings } from "../utils/documentSettings";
+import { defaultDocumentSettings, type DocumentStudioSettings, type PageNumberStyle } from "../utils/documentSettings";
 import { shouldSyncSingleLineHeightMm, singleLineLeadingPt, singleLineOuterHeightMm, singleLineOuterHeightPx } from "../utils/singleLineFrame";
 import type { KeyboardLayout } from "../utils/inpageKeyboard";
 import type { Editor } from "@tiptap/react";
@@ -25,6 +25,9 @@ import { pictureContentDeltaMm } from "../utils/pictureFit";
 import { DEFAULT_PICTURE_TOOL_DEFAULTS, type PictureToolDefaults } from "../utils/objectAttributes";
 import { resolveBorderStrokes, type BorderPatternId } from "../utils/borderPatterns";
 import { isRunAroundBox } from "../utils/runAroundFlow";
+import { masterFacingExtent, masterFacingPadding, masterFacingSlot, type MasterFrame, type PageNumberScript } from "../utils/masterPages";
+import { shouldCompressPageNumberField, type FrameTextRun } from "../utils/singleLineRuns";
+import type { TypographicPreferences } from "../utils/typographicPreferences";
 
 export type FrameKind =
   | "rect"
@@ -47,6 +50,8 @@ export type StudioFrame = {
   /** Line runs the other diagonal when true. */
   flip: boolean;
   text: string;
+  /** Optional inline character runs for Single-Line text boxes (including styled dynamic page numbers). */
+  textRuns?: FrameTextRun[];
   typography?: DocumentStudioSettings["typography"];
   textColor?: string;
   textAlign?: StudioTextAlign;
@@ -392,6 +397,12 @@ export function StudioObjectLayer({
   keyboardLayout,
   pictureBoxDefaults,
   runAroundComposition,
+  masterMode = false,
+  masterSpread = false,
+  pageNumberStyle,
+  defaultNumberScript,
+  zIndexByFrameId,
+  unifiedStacking = false,
 }: {
   editor: Editor | null;
   tool: StudioToolId;
@@ -402,6 +413,12 @@ export function StudioObjectLayer({
   keyboardLayout?: KeyboardLayout | null;
   pictureBoxDefaults?: PictureToolDefaults;
   runAroundComposition?: RunAroundCompositionSettings;
+  masterMode?: boolean;
+  masterSpread?: boolean;
+  pageNumberStyle?: PageNumberStyle;
+  defaultNumberScript?: PageNumberScript;
+  zIndexByFrameId?: Record<string, number>;
+  unifiedStacking?: boolean;
   onFramesChange: (frames: StudioFrame[], source?: "gesture" | "sync") => void;
   onToolAction: (tool: StudioToolId) => void;
   onSelectedChange?: (selectedIds: string[]) => void;
@@ -525,7 +542,9 @@ export function StudioObjectLayer({
       const deletable = frames.filter((frame) => selected.includes(frame.id) && !frame.locked);
       if (!deletable.length) return;
       onFramesChange(frames.filter((frame) => !selected.includes(frame.id) || frame.locked));
-      setSelected(selected.filter((id) => frames.some((frame) => frame.id === id && frame.locked)));
+      if (!masterMode) {
+        setSelected(selected.filter((id) => frames.some((frame) => frame.id === id && frame.locked)));
+      }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
@@ -609,10 +628,10 @@ export function StudioObjectLayer({
     },
   }));
 
-  const updateFrame = (id: string, patch: Partial<Omit<StudioFrame, "paragraphAligns" | "textAlign">> & { textAlign?: StudioTextAlign | null; paragraphAligns?: ParagraphAlign[] | null }, source?: "gesture" | "sync") => {
+  const updateFrame = (id: string, patch: Partial<Omit<StudioFrame, "paragraphAligns" | "textAlign" | "textRuns">> & { textAlign?: StudioTextAlign | null; paragraphAligns?: ParagraphAlign[] | null; textRuns?: FrameTextRun[] | null }, source?: "gesture" | "sync") => {
     emitFrames(framesRef.current.map((frame) => {
       if (frame.id !== id) return frame;
-      const { paragraphAligns, textAlign, ...rest } = patch;
+      const { paragraphAligns, textAlign, textRuns, ...rest } = patch;
       const next: StudioFrame = { ...frame, ...rest };
       if (paragraphAligns !== undefined) {
         if (paragraphAligns === null) delete next.paragraphAligns;
@@ -621,6 +640,10 @@ export function StudioObjectLayer({
       if (textAlign !== undefined) {
         if (textAlign === null) delete next.textAlign;
         else next.textAlign = textAlign;
+      }
+      if (textRuns !== undefined) {
+        if (textRuns === null || textRuns.length === 0) delete next.textRuns;
+        else next.textRuns = textRuns;
       }
       return next;
     }), source);
@@ -660,7 +683,14 @@ export function StudioObjectLayer({
     let page: number;
     let xOnPage: number;
     let yOnPage: number;
-    if (projectionProp) {
+    if (masterSpread) {
+      const pad = masterFacingPadding(pageWidthPx);
+      const centerX = x + w / 2;
+      page = centerX >= pad + pageWidthPx ? 2 : 1;
+      const slot = masterFacingSlot(page === 2 ? "right" : "left", { width: pageWidthPx, height: pageHeightPx });
+      xOnPage = x - slot.x;
+      yOnPage = Math.max(0, y - slot.y);
+    } else if (projectionProp) {
       const count = Math.max(1, pageCount, projectionProp.count);
       const mapped = unprojectPoint(x + w / 2, y + (singleLine ? 0 : h / 2), { ...projectionProp, count });
       page = Math.min(count, Math.max(1, mapped.page + 1));
@@ -668,13 +698,13 @@ export function StudioObjectLayer({
       xOnPage = x - slot.x;
       yOnPage = Math.max(0, y - slot.y);
     } else {
-      page = pageOf(y);
+      page = masterMode ? 1 : pageOf(y);
       xOnPage = x;
-      yOnPage = Math.max(0, y - (page - 1) * stride);
+      yOnPage = masterMode ? Math.max(0, y) : Math.max(0, y - (page - 1) * stride);
     }
     const frameTypography = typography ?? defaultDocumentSettings().typography;
     const defaults = pictureBoxDefaults ?? DEFAULT_PICTURE_TOOL_DEFAULTS;
-    const runAroundDefault = isRunAroundBox({
+    const runAroundDefault = !masterMode && isRunAroundBox({
       kind,
       angle1Deg: isPictureBox(kind) ? defaults.angle1Deg : 0,
     });
@@ -704,10 +734,12 @@ export function StudioObjectLayer({
           }
         : {}),
     };
-    if (textTool) pendingTextFocus.current = frame.id;
+    const focusAfterCreate = masterMode ? singleLine : textTool;
+    if (focusAfterCreate) pendingTextFocus.current = frame.id;
     onChangeRef.current([...framesRef.current, frame]);
     setSelected([frame.id]);
-    if (textTool) onToolAction("text");
+    if (focusAfterCreate) onToolAction("text");
+    else if (masterMode && textTool) onToolAction("select");
     else if (isPictureDrawTool(tool)) {
       // InPage: after drawing a picture box the Hand (content) tool is active
       // and the new box stays targeted, so one click opens the chooser.
@@ -722,12 +754,14 @@ export function StudioObjectLayer({
     onDoubleClickFrame?.(frame);
   };
 
+  const useUnifiedStack = !masterMode && unifiedStacking;
   return (
     <div
       ref={rootRef}
-      className="studio-no-print absolute inset-0 z-[6]"
+      className={`studio-no-print absolute inset-0 ${useUnifiedStack && !drawing ? "" : "z-[6]"}`}
       data-studio-objects="true"
-      style={{ left: projectionProp ? 0 : undefined, right: projectionProp ? "auto" : undefined, bottom: projectionProp ? "auto" : undefined, width:projectionProp?facingExtent(projectionProp).width:undefined,height:projectionProp?facingExtent(projectionProp).height:undefined, pointerEvents: drawing || tool === "select" ? "auto" : "none", cursor: tool === "select" ? "default" : tool === "text" ? "text" : drawing ? "crosshair" : undefined }}
+      data-studio-master-objects={masterMode ? "true" : undefined}
+      style={{ zIndex: useUnifiedStack && drawing ? 1000 : undefined, left: masterSpread || projectionProp ? 0 : undefined, right: masterSpread || projectionProp ? "auto" : undefined, bottom: masterSpread || projectionProp ? "auto" : undefined, width: masterSpread ? masterFacingExtent({ width: pageWidthPx, height: pageHeightPx }).width : projectionProp ? facingExtent(projectionProp).width : undefined, height: masterSpread ? masterFacingExtent({ width: pageWidthPx, height: pageHeightPx }).height : projectionProp ? facingExtent(projectionProp).height : undefined, pointerEvents: drawing || (!useUnifiedStack && tool === "select") ? "auto" : "none", cursor: tool === "select" ? "default" : tool === "text" ? "text" : drawing ? "crosshair" : undefined }}
       onClick={(event) => event.stopPropagation()}
       onContextMenu={(event) => {
         if (tool !== "select") return;
@@ -814,7 +848,23 @@ export function StudioObjectLayer({
           const previewFrames = drag.baseFrames.map((frame) => {
             const original = moved.get(frame.id);
             if (!original) return frame;
-            const placement = resolveMovedFramePlacement(original, dxPx, dyPx, placementOptions);
+            let placement: { page: number; xMm: number; yMm: number };
+            if (masterSpread) {
+              const pad = masterFacingPadding(pageWidthPx);
+              const origSlot = masterFacingSlot(original.page === 2 ? "right" : "left", { width: pageWidthPx, height: pageHeightPx });
+              const projX = origSlot.x + original.xMm * PX_PER_MM + dxPx;
+              const projY = origSlot.y + original.yMm * PX_PER_MM + dyPx;
+              const centerX = projX + (original.wMm * PX_PER_MM) / 2;
+              const destPage = centerX >= pad + pageWidthPx ? 2 : 1;
+              const destSlot = masterFacingSlot(destPage === 2 ? "right" : "left", { width: pageWidthPx, height: pageHeightPx });
+              placement = {
+                page: destPage,
+                xMm: (projX - destSlot.x) / PX_PER_MM,
+                yMm: (projY - destSlot.y) / PX_PER_MM,
+              };
+            } else {
+              placement = resolveMovedFramePlacement(original, dxPx, dyPx, placementOptions);
+            }
             return {
               ...frame,
               page: placement.page,
@@ -919,20 +969,25 @@ export function StudioObjectLayer({
         const stride = pageHeightPx + gapPx;
         // Snap the frame to screen pixels, including a fractional page origin.
         const rootBox = rootRef.current?.getBoundingClientRect();
-        const scale = projectionProp ? zoom : rootBox && rootBox.width > 0 ? rootBox.width/pageWidthPx : 1;
+        const scale = masterSpread || projectionProp ? zoom : rootBox && rootBox.width > 0 ? rootBox.width/pageWidthPx : 1;
         const snap = (value: number, origin = 0) => (Math.round(origin + value * scale) - origin) / scale;
-        const projection=projectionProp,slot=projection?facingSlot(frame.page-1,projection):{x:0,y:(frame.page-1)*stride};
+        const projection=projectionProp,slot=masterSpread ? masterFacingSlot(frame.page === 2 ? "right" : "left", { width: pageWidthPx, height: pageHeightPx }) : projection?facingSlot(frame.page-1,projection):{x:0,y:(frame.page-1)*stride};
         const left = snap(slot.x+frame.xMm * PX_PER_MM, rootBox?.left);
         const top = snap(slot.y+frame.yMm * PX_PER_MM, rootBox?.top);
         const width = Math.max(1, snap(frame.wMm * PX_PER_MM));
         const height = Math.max(1, snap(frame.hMm * PX_PER_MM));
         const active = selected.includes(frame.id) && tool === "select";
         const handTarget = tool === "text" && isPictureBox(frame.kind);
+        const allowTextEdit = masterMode
+          ? tool === "text" && frame.kind === "text" && frame.singleLine === true
+          : tool === "text" && frame.kind === "text";
+        const isMasterMultiLineFrame = masterMode && frame.kind === "text" && frame.singleLine !== true;
         return (
           <div
             key={frame.id}
             data-studio-frame={frame.kind}
             data-studio-frame-id={frame.id}
+            data-studio-z-index={zIndexByFrameId?.[frame.id]}
             onContextMenu={(event) => {
               const isPicture = isPictureBox(frame.kind);
               if (tool !== "select" && !isPicture) return;
@@ -949,12 +1004,13 @@ export function StudioObjectLayer({
               top,
               width,
               height,
+              zIndex: zIndexByFrameId?.[frame.id],
               // Bounds rotation uses the unrotated frame center; positive help angles are anticlockwise, opposite CSS in Y-down screen coordinates.
               transform: frame.angle1Deg !== undefined && Math.abs(frame.angle1Deg) > 1e-9 ? `rotate(${-frame.angle1Deg}deg)` : undefined,
               transformOrigin: "50% 50%",
               overflow: frame.borderPosition === "outside" || frame.angle1Deg !== undefined && Math.abs(frame.angle1Deg) > 1e-9 ? "visible" : undefined,
-              pointerEvents: tool === "text" && frame.kind !== "text" && !isPictureBox(frame.kind) ? "none" : "auto",
-              cursor: handTarget ? (panningFrameId === frame.id ? PICTURE_HAND_CURSOR_DRAGGING : PICTURE_HAND_CURSOR) : tool === "text" ? "text" : drawing ? "crosshair" : tool === "select" ? "move" : "default",
+              pointerEvents: tool === "text" && !allowTextEdit && !isPictureBox(frame.kind) ? "none" : "auto",
+              cursor: handTarget ? (panningFrameId === frame.id ? PICTURE_HAND_CURSOR_DRAGGING : PICTURE_HAND_CURSOR) : allowTextEdit ? "text" : drawing ? "crosshair" : tool === "select" ? "move" : "default",
             }}
             onPointerDown={(event) => {
               if (event.button === 2) return;
@@ -984,10 +1040,16 @@ export function StudioObjectLayer({
                 }
                 return;
               }
-              if (frame.kind === "text" && tool === "text") {
+              if (allowTextEdit) {
                 event.stopPropagation();
                 setSelected([]);
                 event.currentTarget.querySelector<HTMLInputElement | HTMLTextAreaElement>("textarea, input[data-studio-text-frame]")?.focus({ preventScroll: true });
+                return;
+              }
+              if (isMasterMultiLineFrame && tool === "text") {
+                // Multi-Line Master boxes never accept a text caret in Master Mode.
+                event.stopPropagation();
+                event.preventDefault();
                 return;
               }
               if (DRAW_TOOLS.has(tool)) return;
@@ -1014,7 +1076,16 @@ export function StudioObjectLayer({
               (event.currentTarget.closest("[data-studio-objects]") as HTMLElement | null)?.setPointerCapture(event.pointerId);
             }}
           >
-            <FrameShape frame={frame} width={width} height={height} active={active} editable={tool === "text"} keyboardLayout={keyboardLayout} historyBridge={frameHistoryBridge} wrapExclusions={frame.kind === "text" ? runAroundFrameExclusionsPx(frame, wrappingFramesForTarget(frames, frame.id, runAroundComposition)) : undefined} skipByLeading={runAroundComposition?.skipByLeading === true} onTextFocus={() => setSelected([])} onText={(next, edit) => { const current = framesRef.current.find((item) => item.id === frame.id); updateFrame(frame.id, current ? paragraphTextPatch(current, next, edit) : { text: next }); }} onAutoHeight={(nextHMm) => { const current = framesRef.current.find((item) => item.id === frame.id); if (!current || !current.singleLine || !shouldSyncSingleLineHeightMm(current.hMm, nextHMm)) return; updateFrame(frame.id, { hMm: nextHMm }, "sync"); }} onRestore={(snap) => updateFrame(frame.id, snap)} onStyle={(patch) => updateFrame(frame.id, frame.singleLine && patch.typography && !frame.text.trim() ? { ...patch, hMm: singleLineOuterHeightMm(patch.typography) } : patch)} />
+            <FrameShape frame={frame} width={width} height={height} active={active} editable={allowTextEdit} masterFieldPlaceholder={masterMode} compressPageField={shouldCompressPageNumberField(pageNumberStyle, (frame as Partial<MasterFrame>).pageNumberScript, defaultNumberScript ?? "urdu")} typographicPreferences={typography?.preferences} showNoneBorderGuide={masterMode} keyboardLayout={keyboardLayout} historyBridge={frameHistoryBridge} wrapExclusions={!masterMode && frame.kind === "text" ? runAroundFrameExclusionsPx(frame, wrappingFramesForTarget(frames, frame.id, runAroundComposition)) : undefined} skipByLeading={runAroundComposition?.skipByLeading === true} onTextFocus={() => setSelected([])} onText={(next, edit, nextRuns) => { if (!allowTextEdit) return; const current = framesRef.current.find((item) => item.id === frame.id); const basePatch = current ? paragraphTextPatch(current, next, edit) : { text: next }; updateFrame(frame.id, nextRuns !== undefined ? { ...basePatch, textRuns: nextRuns } : basePatch); }} onAutoHeight={(nextHMm) => { const current = framesRef.current.find((item) => item.id === frame.id); if (!current || !current.singleLine || !shouldSyncSingleLineHeightMm(current.hMm, nextHMm)) return; updateFrame(frame.id, { hMm: nextHMm }, "sync"); }} onRestore={(snap) => updateFrame(frame.id, snap)} onStyle={(patch) => updateFrame(frame.id, frame.singleLine && patch.typography && !frame.text.trim() ? { ...patch, hMm: singleLineOuterHeightMm(patch.typography) } : patch)} />
+            {isMasterMultiLineFrame ? (
+              <div
+                aria-hidden="true"
+                data-studio-master-multiline-frame="true"
+                className="pointer-events-none absolute inset-0 flex items-center justify-center border border-dashed border-[#1A3A2A]/50 bg-[#1A3A2A]/[0.03] px-1 text-center text-[10px] text-[#1A3A2A]/70 select-none"
+              >
+                Multi-Line Frame
+              </div>
+            ) : null}
             {isPictureBox(frame.kind) && !frame.imageSrc ? (
               <svg
                 data-studio-picture-hit={frame.kind}
@@ -1145,7 +1216,7 @@ function handlePos(edge: string): CSSProperties {
   return { left: x, top: y, transform: "translate(-50%, -50%)" };
 }
 
-function FrameShape({
+export function FrameShape({
   frame,
   active,
   editable,
@@ -1160,6 +1231,10 @@ function FrameShape({
   historyBridge,
   wrapExclusions,
   skipByLeading,
+  showNoneBorderGuide = false,
+  masterFieldPlaceholder = false,
+  compressPageField = true,
+  typographicPreferences,
 }: {
   frame: StudioFrame;
   active: boolean;
@@ -1167,17 +1242,21 @@ function FrameShape({
   width: number;
   height: number;
   onTextFocus: () => void;
-  onText: (text: string, edit?: TextEditRange) => void;
+  onText: (text: string, edit?: TextEditRange, textRuns?: FrameTextRun[] | null) => void;
   onAutoHeight?: (heightMm: number) => void;
   onRestore: (snap: { text: string; textAlign?: StudioTextAlign | null; paragraphAligns?: ParagraphAlign[] | null }) => void;
-  onStyle: (patch: Partial<Pick<StudioFrame, "typography" | "textColor">> & { textAlign?: StudioTextAlign | null; paragraphAligns?: ParagraphAlign[] | null }) => void;
+  onStyle: (patch: Partial<Pick<StudioFrame, "typography" | "textColor">> & { textAlign?: StudioTextAlign | null; paragraphAligns?: ParagraphAlign[] | null; textRuns?: FrameTextRun[] | null }) => void;
   keyboardLayout?: KeyboardLayout | null;
   historyBridge?: StudioFrameHistoryBridge;
   wrapExclusions?: readonly RunAroundRect[];
   skipByLeading?: boolean;
+  showNoneBorderGuide?: boolean;
+  masterFieldPlaceholder?: boolean;
+  compressPageField?: boolean;
+  typographicPreferences?: TypographicPreferences;
 }) {
   if (frame.kind === "text") {
-    return <StudioTextFrame frameId={frame.id} historyBridge={historyBridge} text={frame.text} singleLine={frame.singleLine} frameWidthMm={frame.wMm} frameHeightMm={frame.hMm} onAutoHeight={onAutoHeight} paragraphAligns={frame.paragraphAligns} typography={frame.typography} textColor={frame.textColor} textAlign={frame.textAlign} keyboardLayout={keyboardLayout} editable={editable} wrapExclusions={wrapExclusions} skipByLeading={skipByLeading} onFocus={onTextFocus} onText={onText} onRestore={onRestore} onStyle={onStyle} />;
+    return <StudioTextFrame frameId={frame.id} historyBridge={historyBridge} text={frame.text} textRuns={frame.textRuns} singleLine={frame.singleLine} masterFieldPlaceholder={masterFieldPlaceholder} compressPageField={compressPageField} typographicPreferences={typographicPreferences} frameWidthMm={frame.wMm} frameHeightMm={frame.hMm} onAutoHeight={onAutoHeight} paragraphAligns={frame.paragraphAligns} typography={frame.typography} textColor={frame.textColor} backgroundColor={frame.backgroundColor} borderPattern={frame.borderPattern} showNoneBorderGuide={showNoneBorderGuide} textAlign={frame.textAlign} keyboardLayout={keyboardLayout} editable={editable} wrapExclusions={wrapExclusions} skipByLeading={skipByLeading} onFocus={onTextFocus} onText={onText} onRestore={onRestore} onStyle={onStyle} />;
   }
   // Pixel-space geometry: the 1px stroke is centred on half-pixel edges.
   const hasExplicitNonePattern = frame.borderPattern === "none";

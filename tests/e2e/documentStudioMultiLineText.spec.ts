@@ -39,11 +39,32 @@ async function storedFrames(page: Page): Promise<StoredFrameRecord[]> {
   });
 }
 
-async function seedFramesAndReload(page: Page, frames: Array<Record<string, unknown>>) {
-  await page.addInitScript(() => localStorage.setItem('qalam-site-language', 'en'));
+const LEGACY_TIPTAP_DRAFT = JSON.stringify({
+  type: 'doc',
+  content: [{ type: 'paragraph' }],
+});
+
+async function seedFramesAndReload(
+  page: Page,
+  frames: Array<Record<string, unknown>>,
+  options?: { legacyTipTap?: boolean },
+) {
+  await page.addInitScript(({ legacyTipTap, draft }) => {
+    try {
+      localStorage.setItem('qalam-site-language', 'en');
+      if (legacyTipTap && !localStorage.getItem('qalam-document-studio-library-migration-v1')) {
+        localStorage.setItem('qalam-document-studio-draft', draft);
+      }
+    } catch {
+      // Ignore non-http opaque origins before navigation.
+    }
+  }, { legacyTipTap: Boolean(options?.legacyTipTap), draft: LEGACY_TIPTAP_DRAFT });
   await page.goto('/tools/document-studio');
   await expect(story(page)).toBeEditable({ timeout: 25000 });
   await expect.poll(() => page.evaluate(() => localStorage.getItem('qalam-document-studio-active-document-v1')), { timeout: 20000 }).not.toBeNull();
+  if (options?.legacyTipTap) {
+    await expect(page.locator('[data-studio-master-default-writing-frame="true"]')).toHaveCount(0);
+  }
   await page.evaluate(next => {
     const id = localStorage.getItem('qalam-document-studio-active-document-v1')!;
     localStorage.setItem('qalam-studio-frames-v1', JSON.stringify({ [id]: next }));
@@ -245,7 +266,7 @@ test('QPG round-trip and Browser Print / Server PDF preserve clipped content wit
     { id: 'ml-overflow', kind: 'text', page: 1, xMm: 22, yMm: 25, wMm: 58, hMm: 22, flip: false, text: LONG_URDU_OVERFLOW, typography },
     { id: 'ml-short', kind: 'text', page: 1, xMm: 100, yMm: 25, wMm: 58, hMm: 25, flip: false, text: SHORT_URDU, typography },
     { id: 'sl-urdu', kind: 'text', page: 1, xMm: 22, yMm: 95, wMm: 58, hMm: 8.5725, flip: false, text: LONG_URDU_SINGLE, singleLine: true, typography },
-  ]);
+  ], { legacyTipTap: true });
 
   await expect(object(page, 'ml-overflow').locator('[data-studio-text-overset="true"]')).toHaveCount(1);
   await expect(object(page, 'ml-short').locator('[data-studio-text-overset="true"]')).toHaveCount(0);

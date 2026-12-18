@@ -41,6 +41,7 @@ export function WindowRuler({
   pxPerMm,
   positiveDirection,
   originName,
+  unit = "mm",
   pageWidthMm,
   pageHeightMm,
   pageSize,
@@ -57,6 +58,7 @@ export function WindowRuler({
   pxPerMm: number;
   positiveDirection: 1 | -1;
   originName: "left" | "right" | "top";
+  unit?: "mm" | "cm" | "in";
   pageWidthMm: number;
   pageHeightMm: number;
   pageSize?: string;
@@ -67,7 +69,7 @@ export function WindowRuler({
   const vertical = axis === "vertical";
   const rootRef = useRef<HTMLDivElement>(null);
   const dragRef = useRef<PhysicalMarginEdge | null>(null);
-  const ticks = calculateWindowRulerTicks({ lengthPx, originPx, pxPerMm, positiveDirection });
+  const ticks = calculateWindowRulerTicks({ lengthPx, originPx, pxPerMm, positiveDirection, unit });
   const ready = lengthPx > 0 && pxPerMm > 0;
   const pageMm = vertical ? pageHeightMm : pageWidthMm;
 
@@ -113,7 +115,7 @@ export function WindowRuler({
       data-studio-ruler={vertical ? undefined : "true"}
       data-studio-vertical-ruler={vertical ? "true" : undefined}
       data-ruler-axis={axis}
-      data-ruler-unit="mm"
+      data-ruler-unit={unit}
       data-ruler-origin={originName}
       data-ruler-bar-px={String(vertical ? INPAGE_VRULER_PX : INPAGE_RULER_BAR_PX)}
       data-ruler-page-width-mm={pageWidthMm}

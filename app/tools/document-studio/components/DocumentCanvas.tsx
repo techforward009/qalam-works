@@ -2,7 +2,7 @@
 
 import {installTypographicPaint} from "../extensions/TypographicPreferences";
 import {parseTypographicPreferences} from "../utils/typographicPreferences";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type { Editor } from "@tiptap/react";
 import {useStudioPageAnchor,type StudioPageAnchor} from "./useStudioPageAnchor";
 import {FacingPasteboard} from "./FacingPasteboard";
@@ -22,7 +22,7 @@ import { blockLeadingPt } from "../utils/autoLeading";
 import { TABLE_CELL_VERTICAL_ALIGNMENT } from "../utils/tableCellVerticalAlignment";
 import { editorFontFamilyStack } from "../utils/fontRegistry";
 import { layoutNaturalSizePx, mmToPx, resolvePhysicalMargins, type PhysicalMarginEdge, type ResolvedPageLayout } from "../utils/pageLayout";
-import type { DocumentStudioSettings } from "../utils/documentSettings";
+import { parseDocumentPreferences, type DocumentStudioSettings } from "../utils/documentSettings";
 import type { KeyboardLayout } from "../utils/inpageKeyboard";
 import type { PictureToolDefaults } from "../utils/objectAttributes";
 import { BLOCK_STYLE_EDITOR_CSS } from "../utils/documentSchema";
@@ -42,13 +42,47 @@ import {
   getQalamPaginationState,
   pageStackHeightPx,
   paginationGeometryFromLayout,
+  requestQalamPaginationRemeasure,
 } from "../extensions/QalamPagination";
 import type { RulerUnit } from "../utils/rulerLayout";
 import { MarginGuides } from "./MarginGuides";
 import { InPageToolPalette, type StudioToolId } from "./InPageToolPalette";
 import { WindowRuler } from "./WindowRuler";
 import { StudioObjectLayer, type StudioFrame, type StudioObjectLayerHandle } from "./StudioObjectLayer";
+import {
+  StudioMasterOverlay,
+  type MasterFrameStylePatch,
+  type MasterInstanceContextRequest,
+  type MasterStorySelectionRequest,
+  type SelectedMasterInstance,
+} from "./StudioMasterOverlay";
+import type { FrameRememberOptions } from "../utils/paragraphAlign";
+import type { MasterStoryHistorySnapshot } from "../utils/studioHistory";
 import type { StudioFrameHistoryBridge } from "./StudioTextFrame";
+import {
+  createEmptyMasterPages,
+  isMasterSideDeleted,
+  masterFacingExtent,
+  masterFacingSlot,
+  resolveEffectivePageCount,
+  resolveMasterNavigationState,
+  resolveMasterReturnTargetPage,
+  type DocumentMasterPages,
+  type MasterFrame,
+  type MasterPageSide,
+  type MasterReturnPageContext,
+  type PageNumberScript,
+} from "../utils/masterPages";
+import { createEmptyMasterStories, type DocumentMasterStories } from "../utils/linkedStories";
+import {
+  buildUnifiedPageZIndexMap,
+  createEmptyPageOverrides,
+  hasOverridesOnPage,
+  type DocumentPageOverrides,
+  type MasterInstanceOverride,
+  type PageStackArrangeAction,
+  type PageStackItemRef,
+} from "../utils/pageStacking";
 import {
   INPAGE_HSCROLL_PX,
   INPAGE_RULER_BAR_PX,
@@ -95,6 +129,39 @@ export default function DocumentCanvas({
   englishFont = "Arial Unicode MS",
   keyboardLayout = null,
   pictureBoxDefaults,
+  editingMaster = false,
+  onToggleMasterMode,
+  activeMasterSide = "left",
+  onActiveMasterSideChange,
+  masterPages: masterPagesProp,
+  masterStories: masterStoriesProp,
+  pageOverrides: pageOverridesProp,
+  derivedMasterFlowPages = 1,
+  onMasterFramesChange,
+  onMasterBoxStoryTextChange,
+  onMasterBoxStoryStyleChange,
+  onMasterStoryHistoryRecord,
+  onMasterStoryHistoryCloseGroup,
+  onMasterStoryBlur,
+  masterStorySelectionRequest,
+  onMasterStorySelectionChange,
+  onDeleteMasterSide,
+  onMasterNumberScriptChange,
+  canMigrateLegacyHeaderFooter = false,
+  onMigrateLegacyHeaderFooter,
+  selectedMasterFrameIds,
+  onSelectedMasterFramesChange,
+  selectedMasterInstance = null,
+  onSelectMasterInstance,
+  onUnlockMasterOnPage,
+  onLockMasterOnPage,
+  onUpdateMasterOverride,
+  onDeleteMasterOnPage,
+  onRestoreMasterOnPage,
+  onRestorePageOverrides,
+  onRestorePageZOrder,
+  onArrangeStackItem,
+  onMasterContextMenu,
 }: {
   editor: Editor | null;
   dir: "rtl" | "ltr";
@@ -130,14 +197,71 @@ export default function DocumentCanvas({
   englishFont?: string;
   keyboardLayout?: KeyboardLayout | null;
   pictureBoxDefaults?: PictureToolDefaults;
+  editingMaster?: boolean;
+  onToggleMasterMode?: () => void;
+  activeMasterSide?: "left" | "right";
+  onActiveMasterSideChange?: (side: "left" | "right") => void;
+  masterPages?: DocumentMasterPages;
+  masterStories?: DocumentMasterStories;
+  pageOverrides?: DocumentPageOverrides;
+  derivedMasterFlowPages?: number;
+  onMasterFramesChange?: (side: MasterPageSide, frames: MasterFrame[], source?: "gesture" | "sync") => void;
+  onMasterBoxStoryTextChange?: (masterFrameId: string, fullText: string) => void;
+  onMasterBoxStoryStyleChange?: (
+    side: MasterPageSide,
+    masterFrameId: string,
+    pageStartParagraphIndex: number,
+    patch: MasterFrameStylePatch,
+  ) => void;
+  onMasterStoryHistoryRecord?: (
+    masterFrameId: string,
+    before: MasterStoryHistorySnapshot,
+    options?: FrameRememberOptions,
+  ) => void;
+  onMasterStoryHistoryCloseGroup?: (masterFrameId: string) => void;
+  onMasterStoryBlur?: (masterFrameId: string) => void;
+  masterStorySelectionRequest?: MasterStorySelectionRequest | null;
+  onMasterStorySelectionChange?: (masterFrameId: string, start: number, end: number) => void;
+  onDeleteMasterSide?: (side: MasterPageSide) => void;
+  onMasterNumberScriptChange?: (script: PageNumberScript) => void;
+  canMigrateLegacyHeaderFooter?: boolean;
+  onMigrateLegacyHeaderFooter?: () => void;
+  selectedMasterFrameIds?: string[];
+  onSelectedMasterFramesChange?: (ids: string[]) => void;
+  selectedMasterInstance?: SelectedMasterInstance | null;
+  onSelectMasterInstance?: (selection: SelectedMasterInstance | null) => void;
+  onUnlockMasterOnPage?: (page: number, masterFrameId: string) => void;
+  onLockMasterOnPage?: (page: number, masterFrameId: string) => void;
+  onUpdateMasterOverride?: (
+    page: number,
+    masterFrameId: string,
+    patch: Pick<MasterInstanceOverride, "xMm" | "yMm" | "wMm" | "hMm">,
+  ) => void;
+  onDeleteMasterOnPage?: (page: number, masterFrameId: string) => void;
+  onRestoreMasterOnPage?: (page: number, masterFrameId: string) => void;
+  onRestorePageOverrides?: (page: number) => void;
+  onRestorePageZOrder?: (page: number) => void;
+  onArrangeStackItem?: (page: number, target: PageStackItemRef, action: PageStackArrangeAction) => void;
+  onMasterContextMenu?: (request: MasterInstanceContextRequest) => void;
 }) {
   const isPages = viewMode !== "pageless";
   const facing=viewMode === "facing";
-  useFacingPageInteraction(editor,facing);
+  const doubleSided = documentSettings.page.doubleSided === true;
+  const masterPages = masterPagesProp ?? createEmptyMasterPages(doubleSided, dir);
+  const masterStories = masterStoriesProp ?? createEmptyMasterStories();
+  const pageOverrides = pageOverridesProp ?? createEmptyPageOverrides();
+  const masterNav = resolveMasterNavigationState(doubleSided, facing, activeMasterSide);
+  const isMasterDoubleSpread = Boolean(editingMaster && doubleSided && facing);
+  const activeSingleMasterSide: MasterPageSide = doubleSided ? activeMasterSide : "single";
+  useFacingPageInteraction(editor, facing && !editingMaster);
   const workspaceRef = useRef<HTMLDivElement>(null);
   const objectLayerRef = useRef<StudioObjectLayerHandle>(null);
   const pasteboardMarqueeRef = useRef<number | null>(null);
   const scrollerRef = useRef<HTMLDivElement>(null);
+  const masterReturnContextRef = useRef<MasterReturnPageContext | null>(null);
+  const prevEditingMasterRef = useRef(editingMaster);
+  const latestPageCountRef = useRef(1);
+  const latestActivePageRef = useRef(1);
   const hShiftRef = useRef<HTMLDivElement>(null);
   const vShiftRef = useRef<HTMLDivElement>(null);
   const panRef = useRef<{ id: number; x: number; y: number; sl: number; st: number } | null>(null);
@@ -178,7 +302,8 @@ export default function DocumentCanvas({
   }, [isPages]);
 
   const natural = layoutNaturalSizePx(pageLayout);
-  const effectiveMinimumPages = effectiveMinimumPageCount(minimumPages, frames);
+  const preservedPageFloor = typeof pageOverrides.preservedPageFloor === "number" ? pageOverrides.preservedPageFloor : 1;
+  const effectiveMinimumPages = Math.max(effectiveMinimumPageCount(minimumPages, frames), preservedPageFloor);
   const geometry = paginationGeometryFromLayout(pageLayout, dir, isPages, effectiveMinimumPages);
 
   useEffect(() => {
@@ -228,15 +353,27 @@ export default function DocumentCanvas({
   const hScrollPx = isPages ? INPAGE_HSCROLL_PX : 0;
   const scrollerWidth = scrollerBox.w > 0 ? scrollerBox.w : Math.max(0, availableWidth - toolboxPx - vRulerPx - vScrollPx);
   const scrollerHeight = scrollerBox.h > 0 ? scrollerBox.h : Math.max(0, availableHeight - hRulerPx - hScrollPx);
-  const pageCount = isPages ? Math.max(effectiveMinimumPages, livePageCount) : 1;
+  const normalObjectMaxPage = frames.reduce((max, f) => (Number.isInteger(f.page) && f.page > max ? f.page : max), 1);
+  const pageCount = isPages
+    ? resolveEffectivePageCount({
+        userMinimumPages: minimumPages,
+        liveMainStoryPages: livePageCount,
+        normalObjectMaxPage,
+        derivedLinkedFlowPages: derivedMasterFlowPages,
+        preservedPageFloor,
+      }).effectivePageCount
+    : 1;
+  latestPageCountRef.current = pageCount;
+  latestActivePageRef.current = activePage;
   useEffect(() => {
     onPageCountChange?.(isPages ? pageCount : null);
   }, [isPages, pageCount, onPageCountChange]);
+  const docPrefs = parseDocumentPreferences(documentSettings.preferences);
   const stackHeight = isPages ? pageStackHeightPx(pageCount, natural.heightPx, PAGE_STACK_GAP_PX) : undefined;
   const baseWidth = isPages || frames.length ? natural.widthPx : Math.min(PAGELESS_MAX_WIDTH_PX, scrollerWidth || PAGELESS_MAX_WIDTH_PX);
   const projection=facing?{width:natural.widthPx,height:natural.heightPx,gap:PAGE_STACK_GAP_PX,count:pageCount}:undefined;
   const spread=projection?facingExtent(projection):null;
-  const bottomPad = 24;
+  const bottomPad = docPrefs.pasteboard.downMm === 25 ? 24 : Math.max(8, Math.round(mmToPx(docPrefs.pasteboard.downMm)));
   const zoomFactor = resolveZoomFactor(
     zoom,
     spread?.width ?? baseWidth,
@@ -244,13 +381,16 @@ export default function DocumentCanvas({
     scrollerWidth,
     Math.max(0, scrollerHeight - PASTEBOARD_TOP_PX - bottomPad),
   );
-  useStudioZoomVisibility(editor,zoomFactor,scrollerRef,viewMode,selectedFrameIds);
-  useStudioPageAnchor(editor,scrollerRef,viewMode,viewAnchor);
+  useStudioZoomVisibility(editor,zoomFactor,scrollerRef,viewMode,selectedFrameIds,Boolean(editingMaster || masterReturnContextRef.current));
+  useStudioPageAnchor(editor,scrollerRef,viewMode,viewAnchor,Boolean(editingMaster || masterReturnContextRef.current));
   const visualWidth = (spread?.width ?? baseWidth) * zoomFactor;
   const visualPageHeight = natural.heightPx * zoomFactor;
   const visualHeight = stackHeight ? (spread?.height ?? stackHeight) * zoomFactor : undefined;
   const pageStride = visualPageHeight + PAGE_STACK_GAP_PX * zoomFactor;
-  const guideOutset = Math.round(PASTEBOARD_GUIDE_PX * zoomFactor);
+  const guideOutset =
+    docPrefs.pasteboard.acrossPercent === 15
+      ? Math.round(PASTEBOARD_GUIDE_PX * zoomFactor)
+      : Math.round(natural.widthPx * (docPrefs.pasteboard.acrossPercent / 100) * zoomFactor);
   const contentWidth = Math.max(scrollerWidth, Math.ceil(visualWidth));
   const topPad=isPages&&!facing?24*zoomFactor:0;
   const contentHeight = Math.max(scrollerHeight, Math.ceil(topPad+(visualHeight ?? visualPageHeight)+bottomPad));
@@ -263,9 +403,146 @@ export default function DocumentCanvas({
   const pxPerMmY = pageLayout.heightMm > 0 ? visualPageHeight / pageLayout.heightMm : 0;
   const rulerSlot=projection?facingSlot(Math.min(pageCount-1,activePage-1),projection):{x:0,y:0};
   const rulerPageLeft=pageLeft+rulerSlot.x*zoomFactor,rulerPageTop=pageTop+rulerSlot.y*zoomFactor;
-  const hOrigin = dir === "rtl" ? rulerPageLeft + baseWidth*zoomFactor : rulerPageLeft;
   const hDirection: 1 | -1 = dir === "rtl" ? -1 : 1;
+  const hOrigin = (dir === "rtl" ? rulerPageLeft + baseWidth*zoomFactor : rulerPageLeft) + docPrefs.rulers.originAcrossMm * pxPerMmX * hDirection;
+  const vOrigin = rulerPageTop + docPrefs.rulers.originDownMm * pxPerMmY;
+  const guideZClass = docPrefs.guides.position === "behind" ? "z-0" : "z-30";
   const rulerLength = Math.max(contentWidth, Math.ceil(hOrigin + 80));
+
+  const masterNavLayoutRef = useRef({
+    editor,
+    facing,
+    naturalWidthPx: natural.widthPx,
+    onVisiblePageChange,
+    pageCount,
+    pageStride,
+    projection,
+    topPad,
+    zoomFactor,
+  });
+  masterNavLayoutRef.current = {
+    editor,
+    facing,
+    naturalWidthPx: natural.widthPx,
+    onVisiblePageChange,
+    pageCount,
+    pageStride,
+    projection,
+    topPad,
+    zoomFactor,
+  };
+
+  useEffect(() => {
+    const prev = prevEditingMasterRef.current;
+    prevEditingMasterRef.current = editingMaster;
+    const el = scrollerRef.current;
+    if (!el || prev === editingMaster) return;
+    const nav = masterNavLayoutRef.current;
+
+    if (editingMaster) {
+      const viewport = el.getBoundingClientRect();
+      let physicalPage = nav.facing
+        ? Math.max(1, Math.min(nav.pageCount, latestActivePageRef.current))
+        : Math.max(1, Math.min(nav.pageCount, Math.floor(el.scrollTop / Math.max(1, nav.pageStride) + 0.35) + 1));
+      let inPageFraction = -1;
+      const papers = Array.from(el.querySelectorAll<HTMLElement>("[data-studio-page-paper]"));
+      if (papers.length > 0 && viewport.height > 0) {
+        if (!nav.facing) {
+          const probeY = viewport.top + Math.min(viewport.height * 0.35, 160);
+          for (let i = 0; i < papers.length; i += 1) {
+            const r = papers[i].getBoundingClientRect();
+            if (r.height > 0 && r.bottom >= probeY) {
+              physicalPage = i + 1;
+              break;
+            }
+          }
+        }
+        const activePaper = papers[Math.max(0, Math.min(papers.length - 1, physicalPage - 1))];
+        const pr = activePaper?.getBoundingClientRect();
+        if (pr && pr.height > 0) {
+          inPageFraction = viewport.top > pr.top
+            ? Math.max(0, Math.min(0.98, (viewport.top - pr.top) / pr.height))
+            : -1;
+        }
+      }
+      masterReturnContextRef.current = {
+        physicalPage,
+        inPageFraction,
+        fallbackScrollTop: el.scrollTop,
+        fallbackScrollLeft: el.scrollLeft,
+        wasFacing: nav.facing,
+      };
+      el.scrollTop = 0;
+      el.scrollLeft = 0;
+      return;
+    }
+
+    const ctx = masterReturnContextRef.current;
+    if (!ctx) return;
+    requestQalamPaginationRemeasure(nav.editor);
+
+    const applyReturnPosition = () => {
+      const live = masterNavLayoutRef.current;
+      const targetPage = resolveMasterReturnTargetPage(ctx, latestPageCountRef.current);
+      const papers = Array.from(el.querySelectorAll<HTMLElement>("[data-studio-page-paper]"));
+      const targetPaper = papers[Math.max(0, Math.min(papers.length - 1, targetPage - 1))];
+      const viewport = el.getBoundingClientRect();
+      const pr = targetPaper?.getBoundingClientRect();
+      if (pr && pr.height > 0 && viewport.height > 0) {
+        if (ctx.inPageFraction >= 0) {
+          el.scrollTop += pr.top + ctx.inPageFraction * pr.height - viewport.top;
+        } else if (live.projection) {
+          const slot = facingSlot(targetPage - 1, live.projection);
+          el.scrollTop = Math.max(0, slot.y * live.zoomFactor);
+        } else {
+          el.scrollTop += pr.top - viewport.top - (targetPage === 1 ? live.topPad : 0);
+        }
+        if (live.projection) {
+          const slot = facingSlot(targetPage - 1, live.projection);
+          el.scrollLeft = Math.max(0, (slot.x + live.naturalWidthPx / 2) * live.zoomFactor - el.clientWidth / 2);
+        } else {
+          el.scrollLeft = ctx.fallbackScrollLeft;
+        }
+      } else {
+        el.scrollTop = ctx.fallbackScrollTop;
+        el.scrollLeft = ctx.fallbackScrollLeft;
+      }
+      preferredPage.current = targetPage;
+      setActivePage(targetPage);
+      live.onVisiblePageChange?.(targetPage);
+      setScrollBox({
+        left: el.scrollLeft,
+        top: el.scrollTop,
+        sw: el.scrollWidth,
+        sh: el.scrollHeight,
+        cw: el.clientWidth,
+        ch: el.clientHeight,
+      });
+    };
+
+    // Apply immediately (handles synchronous DOM & unit tests) and re-verify after
+    // pagination / layout settles over animation frames so reflow cannot drift the viewport.
+    applyReturnPosition();
+    let cancelled = false;
+    let rafId = 0;
+    const settle = (remaining: number) => {
+      if (typeof requestAnimationFrame !== "function") {
+        masterReturnContextRef.current = null;
+        return;
+      }
+      rafId = requestAnimationFrame(() => {
+        if (cancelled) return;
+        applyReturnPosition();
+        if (remaining > 0) settle(remaining - 1);
+        else masterReturnContextRef.current = null;
+      });
+    };
+    settle(3);
+    return () => {
+      cancelled = true;
+      if (rafId && typeof cancelAnimationFrame === "function") cancelAnimationFrame(rafId);
+    };
+  }, [editingMaster]);
 
   useEffect(() => {
     const el = scrollerRef.current;
@@ -273,15 +550,30 @@ export default function DocumentCanvas({
     const sync = () => {
       if (hShiftRef.current) hShiftRef.current.style.transform = `translateX(${-el.scrollLeft}px)`;
       if (vShiftRef.current) vShiftRef.current.style.transform = `translateY(${-el.scrollTop}px)`;
-      const row=Math.floor(el.scrollTop/((natural.heightPx+2*facingPadding(natural.widthPx)+PAGE_STACK_GAP_PX)*zoomFactor));
-      const page = facing?Math.min(pageCount,Math.max(1,2*row)):Math.min(pageCount, Math.max(1, Math.floor(el.scrollTop / pageStride + 0.35) + 1));
-      let report=page;
-      if(facing){
-        if(preferredPage.current&&facingRow(preferredPage.current-1)===row)report=Math.min(pageCount,preferredPage.current);else preferredPage.current=null;const caret=el.querySelector('[data-studio-caret]')?.getBoundingClientRect(),viewport=el.getBoundingClientRect();
-        if(caret&&caret.top>=viewport.top&&caret.bottom<=viewport.bottom){const guide=[...el.querySelectorAll('[data-studio-margin-guide]')].find(node=>{const rect=node.getBoundingClientRect();return caret.left>=rect.left&&caret.right<=rect.right&&caret.top>=rect.top&&caret.bottom<=rect.bottom;});if(guide)report=Number(guide.getAttribute('data-studio-margin-guide'));}
-        setActivePage(report);
+      if (!editingMaster) {
+        const row = Math.floor(el.scrollTop / ((natural.heightPx + 2 * facingPadding(natural.widthPx) + PAGE_STACK_GAP_PX) * zoomFactor));
+        const page = facing
+          ? Math.min(pageCount, Math.max(1, 2 * row))
+          : Math.min(pageCount, Math.max(1, Math.floor(el.scrollTop / Math.max(1, pageStride) + 0.35) + 1));
+        let report = page;
+        if (facing) {
+          if (preferredPage.current && facingRow(preferredPage.current - 1) === row) report = Math.min(pageCount, preferredPage.current);
+          else preferredPage.current = null;
+          const caret = el.querySelector("[data-studio-caret]")?.getBoundingClientRect();
+          const viewport = el.getBoundingClientRect();
+          if (caret && caret.top >= viewport.top && caret.bottom <= viewport.bottom) {
+            const guide = [...el.querySelectorAll("[data-studio-margin-guide]")].find((node) => {
+              const rect = node.getBoundingClientRect();
+              return caret.left >= rect.left && caret.right <= rect.right && caret.top >= rect.top && caret.bottom <= rect.bottom;
+            });
+            if (guide) report = Number(guide.getAttribute("data-studio-margin-guide"));
+          }
+          setActivePage(report);
+        } else {
+          setActivePage(report);
+        }
+        onVisiblePageChange?.(report);
       }
-      onVisiblePageChange?.(report);
       setScrollBox({
         left: el.scrollLeft,
         top: el.scrollTop,
@@ -294,7 +586,7 @@ export default function DocumentCanvas({
     sync();
     el.addEventListener("scroll", sync, { passive: true });
     return () => el.removeEventListener("scroll", sync);
-  }, [isPages, pageCount, pageStride, onVisiblePageChange, contentWidth, contentHeight,facing]);
+  }, [isPages, editingMaster, pageCount, pageStride, onVisiblePageChange, contentWidth, contentHeight, facing, natural.heightPx, natural.widthPx, zoomFactor]);
 
   useEffect(() => {
     if (!(zoomFactor > 0)) return;
@@ -366,6 +658,33 @@ export default function DocumentCanvas({
     else el.scrollTo({ top: (next - 1) * pageStride });
   };
 
+  const hasActiveMasterFrames = useMemo(() => {
+    const sides: MasterPageSide[] = doubleSided ? ["left", "right"] : ["single"];
+    return sides.some((side) => !isMasterSideDeleted(masterPages, side) && masterPages[side].frames.length > 0);
+  }, [doubleSided, masterPages]);
+
+  const unifiedZ = useMemo(
+    () =>
+      buildUnifiedPageZIndexMap({
+        pageCount,
+        doubleSided,
+        masterPages,
+        normalFrames: frames,
+        overrides: pageOverrides,
+      }),
+    [pageCount, doubleSided, masterPages, frames, pageOverrides],
+  );
+
+  const selectedNormalFrame =
+    !editingMaster && selectedFrameIds?.length === 1
+      ? frames.find((f) => f.id === selectedFrameIds[0]) ?? null
+      : null;
+  const activePageHasOverrides = !editingMaster && isPages && hasOverridesOnPage(pageOverrides, activePage);
+  const showOverrideBar =
+    !editingMaster &&
+    isPages &&
+    Boolean(selectedMasterInstance || (selectedNormalFrame && hasActiveMasterFrames) || activePageHasOverrides);
+
   const percentLabel = zoom === "fit-width" ? "Width" : zoom === "fit-page" ? "Page" : `${Math.round(zoomFactor * 100)}%`;
 
   return (
@@ -393,10 +712,214 @@ export default function DocumentCanvas({
       data-studio-zoom={String(zoom)}
       data-studio-zoom-factor={String(zoomFactor)}
       data-ruler-preferred-unit={rulerUnit}
+      data-studio-general-unit={docPrefs.measurementUnits.general}
+      data-studio-char-unit={docPrefs.measurementUnits.character}
+      data-studio-pasteboard-across-pct={String(docPrefs.pasteboard.acrossPercent)}
+      data-studio-pasteboard-down-mm={String(docPrefs.pasteboard.downMm)}
+      data-studio-guides-position={docPrefs.guides.position}
+      data-studio-guides-snap-mm={String(docPrefs.guides.snapDistanceMm)}
+      data-studio-ruler-origin-across-mm={String(docPrefs.rulers.originAcrossMm)}
+      data-studio-ruler-origin-down-mm={String(docPrefs.rulers.originDownMm)}
       data-qalam-pagination-owner={isPages ? "extension" : undefined}
     >
       {isPages ? <InPageToolPalette tool={tool} onTool={chooseTool} isUr={isUr} /> : null}
       <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+        {editingMaster && isPages ? (
+          canMigrateLegacyHeaderFooter && onMigrateLegacyHeaderFooter ? (
+            <div
+              data-studio-master-legacy-notice="true"
+              className="studio-no-print flex shrink-0 flex-wrap items-center justify-end gap-2 border-b border-[#1A3A2A]/20 bg-[#F4F7F5] px-3 py-1 text-xs text-[#1A3A2A]"
+              dir="ltr"
+            >
+              <button
+                type="button"
+                data-studio-master-migrate-legacy="true"
+                onClick={() => onMigrateLegacyHeaderFooter()}
+                className="rounded border border-[#1A3A2A]/40 bg-white px-2 py-0.5 text-[11px] font-medium text-[#1A3A2A] hover:bg-[#F3F7F2]"
+              >
+                {isUr ? "پرانا ہیڈر/فوٹر منتقل کریں" : "Migrate Legacy Header/Footer"}
+              </button>
+            </div>
+          ) : null
+        ) : showOverrideBar ? (
+          <div
+            data-studio-override-bar="true"
+            className="studio-no-print flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[#B8935A]/30 bg-[#FAF6EE] px-3 py-1 text-xs text-[#2E2416]"
+            dir="ltr"
+          >
+            {selectedMasterInstance ? (() => {
+              const { page, masterFrameId } = selectedMasterInstance;
+              const ov = pageOverrides.byPage[page]?.[masterFrameId];
+              const isUnlocked = ov?.unlocked === true;
+              const hasObjOv = Boolean(ov);
+              const hasZ = Boolean(pageOverrides.zOrderByPage[page]?.length);
+              return (
+                <>
+                  <span className="font-medium">
+                    Master Object (Page {page}) — {isUnlocked ? "Unlocked on This Page" : "Locked (Inherited)"}
+                  </span>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {isUnlocked ? (
+                      <button
+                        type="button"
+                        data-studio-override-action="lock"
+                        onClick={() => onLockMasterOnPage?.(page, masterFrameId)}
+                        className="rounded border border-[#1A3A2A]/35 bg-white px-2 py-0.5 text-[11px] hover:bg-[#F3F7F2]"
+                      >
+                        Lock on This Page
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        data-studio-override-action="unlock"
+                        onClick={() => onUnlockMasterOnPage?.(page, masterFrameId)}
+                        className="rounded border border-[#B8935A] bg-white px-2 py-0.5 text-[11px] font-medium hover:bg-[#FDF9F0]"
+                      >
+                        Unlock on This Page
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      data-studio-override-action="send-to-back"
+                      onClick={() => onArrangeStackItem?.(page, { source: "master", masterFrameId }, "send-to-back")}
+                      className="rounded border border-slate-400 bg-white px-2 py-0.5 text-[11px] hover:bg-slate-50"
+                    >
+                      Send to Back
+                    </button>
+                    <button
+                      type="button"
+                      data-studio-override-action="bring-to-front"
+                      onClick={() => onArrangeStackItem?.(page, { source: "master", masterFrameId }, "bring-to-front")}
+                      className="rounded border border-slate-400 bg-white px-2 py-0.5 text-[11px] hover:bg-slate-50"
+                    >
+                      Bring to Front
+                    </button>
+                    <button
+                      type="button"
+                      data-studio-override-action="send-backward"
+                      onClick={() => onArrangeStackItem?.(page, { source: "master", masterFrameId }, "send-backward")}
+                      className="rounded border border-slate-400 bg-white px-2 py-0.5 text-[11px] hover:bg-slate-50"
+                    >
+                      Send Backward
+                    </button>
+                    <button
+                      type="button"
+                      data-studio-override-action="bring-forward"
+                      onClick={() => onArrangeStackItem?.(page, { source: "master", masterFrameId }, "bring-forward")}
+                      className="rounded border border-slate-400 bg-white px-2 py-0.5 text-[11px] hover:bg-slate-50"
+                    >
+                      Bring Forward
+                    </button>
+                    <button
+                      type="button"
+                      data-studio-override-action="delete-on-page"
+                      onClick={() => onDeleteMasterOnPage?.(page, masterFrameId)}
+                      className="rounded border border-red-700/40 bg-white px-2 py-0.5 text-[11px] text-red-800 hover:bg-red-50"
+                    >
+                      Delete on This Page
+                    </button>
+                    {hasObjOv ? (
+                      <button
+                        type="button"
+                        data-studio-override-action="restore-object"
+                        onClick={() => onRestoreMasterOnPage?.(page, masterFrameId)}
+                        className="rounded border border-[#1A3A2A]/40 bg-white px-2 py-0.5 text-[11px] text-[#1A3A2A] hover:bg-[#F3F7F2]"
+                      >
+                        Restore Master Object
+                      </button>
+                    ) : null}
+                    {hasZ ? (
+                      <button
+                        type="button"
+                        data-studio-override-action="restore-z"
+                        onClick={() => onRestorePageZOrder?.(page)}
+                        className="rounded border border-[#1A3A2A]/40 bg-white px-2 py-0.5 text-[11px] text-[#1A3A2A] hover:bg-[#F3F7F2]"
+                      >
+                        Restore Page Stacking
+                      </button>
+                    ) : null}
+                  </div>
+                </>
+              );
+            })() : selectedNormalFrame ? (
+              <>
+                <span className="font-medium">
+                  Object Stacking (Page {selectedNormalFrame.page})
+                </span>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    data-studio-override-action="send-to-back"
+                    onClick={() => onArrangeStackItem?.(selectedNormalFrame.page, { source: "normal", frameId: selectedNormalFrame.id }, "send-to-back")}
+                    className="rounded border border-slate-400 bg-white px-2 py-0.5 text-[11px] hover:bg-slate-50"
+                  >
+                    Send to Back
+                  </button>
+                  <button
+                    type="button"
+                    data-studio-override-action="bring-to-front"
+                    onClick={() => onArrangeStackItem?.(selectedNormalFrame.page, { source: "normal", frameId: selectedNormalFrame.id }, "bring-to-front")}
+                    className="rounded border border-slate-400 bg-white px-2 py-0.5 text-[11px] hover:bg-slate-50"
+                  >
+                    Bring to Front
+                  </button>
+                  <button
+                    type="button"
+                    data-studio-override-action="send-backward"
+                    onClick={() => onArrangeStackItem?.(selectedNormalFrame.page, { source: "normal", frameId: selectedNormalFrame.id }, "send-backward")}
+                    className="rounded border border-slate-400 bg-white px-2 py-0.5 text-[11px] hover:bg-slate-50"
+                  >
+                    Send Backward
+                  </button>
+                  <button
+                    type="button"
+                    data-studio-override-action="bring-forward"
+                    onClick={() => onArrangeStackItem?.(selectedNormalFrame.page, { source: "normal", frameId: selectedNormalFrame.id }, "bring-forward")}
+                    className="rounded border border-slate-400 bg-white px-2 py-0.5 text-[11px] hover:bg-slate-50"
+                  >
+                    Bring Forward
+                  </button>
+                  {pageOverrides.zOrderByPage[selectedNormalFrame.page]?.length ? (
+                    <button
+                      type="button"
+                      data-studio-override-action="restore-z"
+                      onClick={() => onRestorePageZOrder?.(selectedNormalFrame.page)}
+                      className="rounded border border-[#1A3A2A]/40 bg-white px-2 py-0.5 text-[11px] text-[#1A3A2A] hover:bg-[#F3F7F2]"
+                    >
+                      Restore Page Stacking
+                    </button>
+                  ) : null}
+                </div>
+              </>
+            ) : (
+              <>
+                <span className="font-medium">
+                  Page {activePage} has local Master overrides
+                </span>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {pageOverrides.zOrderByPage[activePage]?.length ? (
+                    <button
+                      type="button"
+                      data-studio-override-action="restore-z"
+                      onClick={() => onRestorePageZOrder?.(activePage)}
+                      className="rounded border border-[#1A3A2A]/40 bg-white px-2 py-0.5 text-[11px] text-[#1A3A2A] hover:bg-[#F3F7F2]"
+                    >
+                      Restore Page Stacking
+                    </button>
+                  ) : null}
+                  <button
+                    type="button"
+                    data-studio-override-action="restore-page"
+                    onClick={() => onRestorePageOverrides?.(activePage)}
+                    className="rounded border border-[#1A3A2A]/40 bg-white px-2 py-0.5 text-[11px] text-[#1A3A2A] hover:bg-[#F3F7F2]"
+                  >
+                    Restore Master Objects on Page {activePage}
+                  </button>
+                </div>
+              </>
+            )}
+          </div>
+        ) : null}
         {showRuler ? (
           <div className="studio-no-print flex shrink-0 bg-white" data-studio-ruler-frame="true" style={{ height: INPAGE_RULER_BAR_PX }}>
             <div
@@ -419,6 +942,7 @@ export default function DocumentCanvas({
                   pxPerMm={pxPerMmX}
                   positiveDirection={hDirection}
                   originName={dir === "rtl" ? "right" : "left"}
+                  unit={docPrefs.measurementUnits.general}
                   pageWidthMm={pageLayout.widthMm}
                   pageHeightMm={pageLayout.heightMm}
                   pageSize={pageLayout.size}
@@ -437,11 +961,12 @@ export default function DocumentCanvas({
                 <WindowRuler
                   axis="vertical"
                   lengthPx={Math.max(1, contentHeight)}
-                  originPx={rulerPageTop}
+                  originPx={vOrigin}
                   pageStartPx={rulerPageTop}
                   pxPerMm={pxPerMmY}
                   positiveDirection={1}
                   originName="top"
+                  unit={docPrefs.measurementUnits.general}
                   pageWidthMm={pageLayout.widthMm}
                   pageHeightMm={pageLayout.heightMm}
                   pageSize={pageLayout.size}
@@ -460,7 +985,7 @@ export default function DocumentCanvas({
             onContextMenu={(event) => {
               if (!isPages || tool !== "select") return;
               const target = event.target instanceof Element ? event.target : null;
-              if (target?.closest("[data-studio-objects]")) return;
+              if (target?.closest("[data-studio-frame-id], [data-studio-master-instance]")) return;
               event.preventDefault();
               event.stopPropagation();
               const detail = { id: "", x: event.clientX, y: event.clientY, tool: "select-empty" };
@@ -477,7 +1002,8 @@ export default function DocumentCanvas({
               }
               if (isPages && tool === "select" && event.button === 0) {
                 const target = event.target instanceof Element ? event.target : null;
-                if (target?.closest("[data-studio-objects]")) return;
+                if (target?.closest("[data-studio-frame-id], [data-studio-master-instance]")) return;
+                onSelectMasterInstance?.(null);
                 event.preventDefault();
                 pasteboardMarqueeRef.current = event.pointerId;
                 objectLayerRef.current?.startMarquee(event);
@@ -536,7 +1062,7 @@ export default function DocumentCanvas({
                 {isPages && !facing ? (
                   <>
                     <div
-                      className="studio-no-print pointer-events-none absolute z-0"
+                      className={`studio-no-print pointer-events-none absolute ${guideZClass}`}
                       data-studio-pasteboard-guide="left"
                       data-guide-outset={String(guideOutset)}
                       style={{
@@ -550,7 +1076,7 @@ export default function DocumentCanvas({
                       aria-hidden
                     />
                     <div
-                      className="studio-no-print pointer-events-none absolute z-0"
+                      className={`studio-no-print pointer-events-none absolute ${guideZClass}`}
                       data-studio-pasteboard-guide="right"
                       data-guide-outset={String(guideOutset)}
                       style={{
@@ -567,11 +1093,18 @@ export default function DocumentCanvas({
                 ) : null}
                 <div
                   className={`relative min-w-0 ${isPages ? "" : "rounded-lg bg-white shadow-[0_4px_18px_rgba(26,58,42,0.06)] focus-within:ring-2 focus-within:ring-[#B8935A]/40"}`}
-                  style={{ width: visualWidth, height: visualHeight,overflow:facing?"clip":undefined }}
+                  style={{
+                    width: visualWidth,
+                    height: visualHeight,
+                    overflow: facing ? "clip" : undefined,
+                    ...(editingMaster ? { visibility: "hidden", pointerEvents: "none" } : {}),
+                  }}
                   data-studio-pages-stack={isPages ? "true" : undefined}
                   data-studio-pageless={isPages ? undefined : "true"}
                   data-studio-print-surface="true"
                   data-studio-facing={facing?"true":undefined}
+                  data-studio-layout-suspended={editingMaster ? "true" : undefined}
+                  aria-hidden={editingMaster ? "true" : undefined}
                 >
                   <div
                     data-studio-zoom-surface="true"
@@ -691,6 +1224,37 @@ export default function DocumentCanvas({
                           }`}
                           style={typeVars}
                         />
+                        {isPages && !editingMaster ? (
+                          <StudioMasterOverlay
+                            masterPages={masterPages}
+                            masterStories={masterStories}
+                            pageOverrides={pageOverrides}
+                            doubleSided={doubleSided}
+                            pageCount={pageCount}
+                            pageWidthPx={natural.widthPx}
+                            pageHeightPx={natural.heightPx}
+                            gapPx={PAGE_STACK_GAP_PX}
+                            firstPageNumber={documentSettings.page.firstPageNumber ?? 1}
+                            pageNumberStyle={documentSettings.page.pageNumberStyle}
+                            typographicPreferences={documentSettings.typography.preferences}
+                            projection={projection}
+                            zoom={zoomFactor}
+                            tool={tool}
+                            keyboardLayout={keyboardLayout}
+                            zIndexByMasterKey={unifiedZ.masterZIndex}
+                            selectedMasterInstance={selectedMasterInstance}
+                            onSelectMasterInstance={onSelectMasterInstance}
+                            onUpdateMasterOverride={onUpdateMasterOverride}
+                            onMasterContextMenu={onMasterContextMenu}
+                            onMasterBoxStoryTextChange={onMasterBoxStoryTextChange}
+                            onMasterBoxStoryStyleChange={onMasterBoxStoryStyleChange}
+                            onMasterStoryHistoryRecord={onMasterStoryHistoryRecord}
+                            onMasterStoryHistoryCloseGroup={onMasterStoryHistoryCloseGroup}
+                            onMasterStoryBlur={onMasterStoryBlur}
+                            masterStorySelectionRequest={masterStorySelectionRequest}
+                            onMasterStorySelectionChange={onMasterStorySelectionChange}
+                          />
+                        ) : null}
                         <StudioObjectLayer zoom={zoomFactor} projection={projection} runAroundComposition={documentSettings.runAround}
                           layerRef={objectLayerRef}
                           onGestureBegin={onObjectGestureBegin}
@@ -703,9 +1267,14 @@ export default function DocumentCanvas({
                           onFramesChange={onFramesChange ?? (() => undefined)}
                           onToolAction={chooseTool}
                           selectedIds={selectedFrameIds}
-                          onSelectedChange={onSelectedFramesChange}
+                          onSelectedChange={(ids) => {
+                            if (ids.length > 0) onSelectMasterInstance?.(null);
+                            onSelectedFramesChange?.(ids);
+                          }}
                           onDoubleClickFrame={onDoubleClickFrame}
                           pictureBoxDefaults={pictureBoxDefaults}
+                          zIndexByFrameId={unifiedZ.normalZIndex}
+                          unifiedStacking={hasActiveMasterFrames}
                           pageCount={pageCount}
                           pageWidthPx={natural.widthPx}
                           pageHeightPx={natural.heightPx}
@@ -717,6 +1286,137 @@ export default function DocumentCanvas({
                     </div>
                   </div>
                 </div>
+                {editingMaster && isPages ? (() => {
+                  const masterSpreadExtent = isMasterDoubleSpread
+                    ? masterFacingExtent({ width: natural.widthPx, height: natural.heightPx })
+                    : { width: natural.widthPx, height: natural.heightPx };
+                  const masterVisualW = masterSpreadExtent.width * zoomFactor;
+                  const masterVisualH = masterSpreadExtent.height * zoomFactor;
+                  const masterCombinedFrames: StudioFrame[] = isMasterDoubleSpread
+                    ? [
+                        ...(isMasterSideDeleted(masterPages, "left") ? [] : masterPages.left.frames.map((f) => ({ ...f, page: 1 }))),
+                        ...(isMasterSideDeleted(masterPages, "right") ? [] : masterPages.right.frames.map((f) => ({ ...f, page: 2 }))),
+                      ]
+                    : isMasterSideDeleted(masterPages, activeSingleMasterSide)
+                      ? []
+                      : masterPages[activeSingleMasterSide].frames.map((f) => ({ ...f, page: 1 }));
+                  const handleMasterLayerChange = (nextFrames: StudioFrame[], source?: "gesture" | "sync") => {
+                    if (!onMasterFramesChange) return;
+                    if (isMasterDoubleSpread) {
+                      const nextLeft = nextFrames.filter((f) => f.page !== 2).map((f) => ({ ...f, page: 1 }) as MasterFrame);
+                      const nextRight = nextFrames.filter((f) => f.page === 2).map((f) => ({ ...f, page: 1 }) as MasterFrame);
+                      onMasterFramesChange("left", nextLeft, source);
+                      onMasterFramesChange("right", nextRight, source);
+                    } else {
+                      onMasterFramesChange(activeSingleMasterSide, nextFrames.map((f) => ({ ...f, page: 1 }) as MasterFrame), source);
+                    }
+                  };
+                  const visibleMasterSides: MasterPageSide[] = isMasterDoubleSpread
+                    ? ["left", "right"]
+                    : [activeSingleMasterSide];
+                  return (
+                    <div
+                      data-studio-master-canvas="true"
+                      data-studio-master-layout={isMasterDoubleSpread ? "double-facing" : doubleSided ? `double-single-${activeMasterSide}` : "single"}
+                      className="absolute top-0 left-0 z-[20]"
+                      style={{ width: masterVisualW, height: masterVisualH }}
+                      onClick={(event) => {
+                        // Object-only canvas: clicking blank Master surface never focuses the main story editor.
+                        event.stopPropagation();
+                      }}
+                    >
+                      <div
+                        data-studio-master-zoom-surface="true"
+                        style={{
+                          width: masterSpreadExtent.width,
+                          height: masterSpreadExtent.height,
+                          transform: `scale(${zoomFactor})`,
+                          transformOrigin: "top left",
+                          position: "relative",
+                        }}
+                      >
+                        {visibleMasterSides.map((side) => {
+                          const slot = isMasterDoubleSpread
+                            ? masterFacingSlot(side === "right" ? "right" : "left", { width: natural.widthPx, height: natural.heightPx })
+                            : { x: 0, y: 0 };
+                          const deleted = isMasterSideDeleted(masterPages, side);
+                          return (
+                            <div
+                              key={side}
+                              data-studio-master-sheet={side}
+                              data-studio-master-deleted={deleted ? "true" : undefined}
+                              className="absolute bg-white"
+                              style={{
+                                left: slot.x,
+                                top: slot.y,
+                                width: natural.widthPx,
+                                height: natural.heightPx,
+                                border: "1px solid #1A3A2A",
+                                boxShadow: "-3px 0 0 #404040, -3px 3px 0 #404040, 0 3px 0 #404040",
+                              }}
+                            >
+                              <div
+                                aria-hidden="true"
+                                className="pointer-events-none absolute"
+                                style={{
+                                  left: mmToPx(printMargins.leftMm),
+                                  right: mmToPx(printMargins.rightMm),
+                                  top: mmToPx(printMargins.topMm),
+                                  bottom: mmToPx(printMargins.bottomMm),
+                                  border: "1px dashed #6b7280",
+                                }}
+                              />
+                              <div
+                                aria-hidden="true"
+                                className="pointer-events-none absolute bottom-1 right-2 text-[10px] font-medium text-[#1A3A2A]/60 select-none"
+                              >
+                                {side === "single"
+                                  ? (isUr ? "ماسٹر صفحہ" : "Master Page")
+                                  : side === "left"
+                                    ? (isUr ? "بایاں ماسٹر (طاق)" : "Left Master (Odd)")
+                                    : (isUr ? "دایاں ماسٹر (جفت)" : "Right Master (Even)")}
+                              </div>
+                              {deleted ? (
+                                <div
+                                  data-studio-master-deleted-notice={side}
+                                  className="pointer-events-none absolute inset-0 flex items-center justify-center bg-[#f8fafc]/80 text-xs text-gray-600 select-none"
+                                >
+                                  {isUr
+                                    ? "یہ ماسٹر صفحہ حذف کیا جا چکا ہے۔ نیا Object بنانے سے یہ دوبارہ فعال ہو جائے گا۔"
+                                    : "This Master Page was deleted. Draw an object to recreate it."}
+                                </div>
+                              ) : null}
+                            </div>
+                          );
+                        })}
+                        <StudioObjectLayer
+                          masterMode
+                          masterSpread={isMasterDoubleSpread}
+                          pageNumberStyle={documentSettings.page.pageNumberStyle}
+                          defaultNumberScript={masterPages.defaultNumberScript}
+                          zoom={zoomFactor}
+                          editor={null}
+                          keyboardLayout={keyboardLayout}
+                          tool={tool}
+                          frames={masterCombinedFrames}
+                          typography={documentSettings.typography}
+                          onFramesChange={handleMasterLayerChange}
+                          onToolAction={chooseTool}
+                          selectedIds={selectedMasterFrameIds}
+                          onSelectedChange={onSelectedMasterFramesChange}
+                          onDoubleClickFrame={onDoubleClickFrame}
+                          pictureBoxDefaults={pictureBoxDefaults}
+                          pageCount={isMasterDoubleSpread ? 2 : 1}
+                          pageWidthPx={natural.widthPx}
+                          pageHeightPx={natural.heightPx}
+                          gapPx={PAGE_STACK_GAP_PX}
+                          marginTopPx={geometry.marginTopPx}
+                          marginRightPx={geometry.marginRightPx}
+                        />
+                      </div>
+                    </div>
+                  );
+                })() : null}
               </div>
             </div>
           </div>
@@ -729,10 +1429,61 @@ export default function DocumentCanvas({
             style={{ height: INPAGE_HSCROLL_PX, background: "#f0f0f0", boxShadow: "inset 0 1px 0 #fff, inset 0 -1px 0 #696969" }}
           >
             <div className="flex h-full shrink-0 items-center gap-px px-px" data-studio-page-nav="true" data-latin-control="true" style={{ color: "#000", fontFamily: "QalamUITahoma, Tahoma, Arial, sans-serif", fontSize: 11 }}>
-              <button type="button" disabled aria-label={isUr ? "ماسٹر صفحات" : "Master pages"} title={isUr ? "جلد آ رہا ہے" : "Coming soon"} style={{ ...navButton, width: 11, color: "#808080" }}>M</button>
-              <button type="button" aria-label={isUr ? "پچھلا صفحہ" : "Previous page"} style={navButton} onClick={() => stepPage(-1)}>{"<"}</button>
-              <span style={{ ...navField, width: 78 }} data-studio-page-label="true">{(documentSettings.page.firstPageNumber ?? 1) - 1 + (facing?activePage:Math.min(pageCount, Math.max(1, Math.floor(scrollBox.top / Math.max(1, pageStride) + 0.35) + 1)))}/{(documentSettings.page.firstPageNumber ?? 1) - 1 + pageCount}</span>
-              <button type="button" aria-label={isUr ? "اگلا صفحہ" : "Next page"} style={navButton} onClick={() => stepPage(1)}>{">"}</button>
+              <button
+                type="button"
+                data-studio-master-button="true"
+                aria-pressed={Boolean(editingMaster)}
+                aria-label={isUr ? "ماسٹر صفحات" : "Master pages"}
+                title={isUr ? "ماسٹر پیج موڈ کھولیں / بند کریں" : "Toggle Master Page Mode"}
+                onClick={() => onToggleMasterMode?.()}
+                style={{
+                  ...navButton,
+                  width: 15,
+                  fontWeight: editingMaster ? 700 : 400,
+                  color: editingMaster ? "#fff" : "#000",
+                  background: editingMaster ? "#1A3A2A" : "#f0f0f0",
+                  boxShadow: editingMaster
+                    ? "inset 1px 1px 0 #0d1f16, inset -1px -1px 0 #3f6d56"
+                    : navButton.boxShadow,
+                }}
+              >
+                M
+              </button>
+              <button
+                type="button"
+                aria-label={isUr ? "پچھلا صفحہ" : "Previous page"}
+                disabled={editingMaster ? !masterNav.canStepPrev : false}
+                style={{ ...navButton, color: editingMaster && !masterNav.canStepPrev ? "#808080" : "#000" }}
+                onClick={() => {
+                  if (editingMaster) {
+                    if (masterNav.canStepPrev) onActiveMasterSideChange?.("left");
+                    return;
+                  }
+                  stepPage(-1);
+                }}
+              >
+                {"<"}
+              </button>
+              <span style={{ ...navField, width: 78 }} data-studio-page-label="true">
+                {editingMaster
+                  ? masterNav.label
+                  : `${(documentSettings.page.firstPageNumber ?? 1) - 1 + (facing ? activePage : Math.min(pageCount, Math.max(1, Math.floor(scrollBox.top / Math.max(1, pageStride) + 0.35) + 1)))}/${(documentSettings.page.firstPageNumber ?? 1) - 1 + pageCount}`}
+              </span>
+              <button
+                type="button"
+                aria-label={isUr ? "اگلا صفحہ" : "Next page"}
+                disabled={editingMaster ? !masterNav.canStepNext : false}
+                style={{ ...navButton, color: editingMaster && !masterNav.canStepNext ? "#808080" : "#000" }}
+                onClick={() => {
+                  if (editingMaster) {
+                    if (masterNav.canStepNext) onActiveMasterSideChange?.("right");
+                    return;
+                  }
+                  stepPage(1);
+                }}
+              >
+                {">"}
+              </button>
               <select aria-label="Zoom" data-studio-zoom-control data-studio-zoom-label="true" value={zoom} onChange={event=>onZoomChange?.(parseStoredZoom(event.target.value))} style={{...navField,width:46,border:0,padding:0,appearance:"none",fontFamily:"QalamUITahoma, Tahoma, Arial, sans-serif",color:"#000"}}>
                 {DOCUMENT_ZOOM_PRESETS.map(level=><option key={level} value={level}>{level}%</option>)}
                 <option value="fit-width">Width</option><option value="fit-page">Page</option>

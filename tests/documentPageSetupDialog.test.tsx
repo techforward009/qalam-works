@@ -8,7 +8,8 @@ function setup(){const onApply=vi.fn(),onClose=vi.fn();const settings=defaultDoc
 it('shows the InPage paper list and existing margins with no unrelated view controls',()=>{
  setup();expect([...screen.getByLabelText('Page size').querySelectorAll('option')].map(el=>el.textContent)).toEqual(['A4 210x297mm','A5 148x210mm','B4 250x353mm','B5 176x250mm','Folio 8.5x13"','Legal 8.5x14"','Quarto 215x275mm','Custom Size']);
  expect((screen.getByLabelText('Width') as HTMLInputElement).value).toBe('210mm');expect((screen.getByLabelText('left margin') as HTMLInputElement).value).toBe('12.7mm');
- expect((screen.getByLabelText('Facing Pages') as HTMLInputElement).disabled).toBe(true);expect((screen.getByLabelText('Double Sided') as HTMLInputElement).disabled).toBe(true);
+ expect((screen.getByLabelText('Facing Pages') as HTMLInputElement).disabled).toBe(true);expect((screen.getByLabelText('Double Sided') as HTMLInputElement).disabled).toBe(false);
+ expect((screen.getByLabelText('Double Sided') as HTMLInputElement).checked).toBe(false);
  expect((screen.getByLabelText('Gutter') as HTMLInputElement).value).toBe('4.23mm');
  expect(screen.getByRole('button',{name:'Increase Columns'})).toBeTruthy();expect(screen.getByRole('button',{name:'Decrease Gutter'})).toBeTruthy();
 });
@@ -22,7 +23,8 @@ it.each([['a5','148mm','210mm'],['b5','176mm','250mm'],['folio','215.9mm','330.2
  setup();fireEvent.change(screen.getByLabelText('Page size'),{target:{value:size}});expect((screen.getByLabelText('Width') as HTMLInputElement).value).toBe(width);expect((screen.getByLabelText('Height') as HTMLInputElement).value).toBe(height);
 });
 it('rejects invalid dimensions and margins without applying',()=>{const{onApply}=setup();fireEvent.change(screen.getByLabelText('Width'),{target:{value:'bad'}});fireEvent.submit(screen.getByRole('dialog'));expect(onApply).not.toHaveBeenCalled();expect(screen.getByRole('alert')).toBeTruthy();});
-it('applies physical margins without relabeling them as mirrored margins',()=>{const{onApply}=setup();fireEvent.change(screen.getByLabelText('left margin'),{target:{value:'15mm'}});fireEvent.change(screen.getByLabelText('right margin'),{target:{value:'20mm'}});fireEvent.submit(screen.getByRole('dialog'));expect(onApply).toHaveBeenCalledWith(expect.objectContaining({left:15,right:20}));});
+it('applies physical margins without relabeling them as mirrored margins',()=>{const{onApply}=setup();fireEvent.change(screen.getByLabelText('left margin'),{target:{value:'15mm'}});fireEvent.change(screen.getByLabelText('right margin'),{target:{value:'20mm'}});fireEvent.submit(screen.getByRole('dialog'));expect(onApply).toHaveBeenCalledWith(expect.objectContaining({left:15,right:20,doubleSided:false}));});
+it('persists Double Sided document structure independently of view display mode',()=>{const{onApply}=setup();const checkbox=screen.getByLabelText('Double Sided') as HTMLInputElement;fireEvent.click(checkbox);expect(checkbox.checked).toBe(true);fireEvent.submit(screen.getByRole('dialog'));expect(onApply).toHaveBeenCalledWith(expect.objectContaining({doubleSided:true}));});
 it('Cancel and Escape do not apply changes',()=>{const{onApply,onClose}=setup();fireEvent.keyDown(screen.getByRole('dialog'),{key:'Escape'});fireEvent.click(screen.getByRole('button',{name:'Cancel'}));expect(onClose).toHaveBeenCalledTimes(2);expect(onApply).not.toHaveBeenCalled();});
 it('rejects out-of-range column guides',()=>{const{onApply}=setup();fireEvent.change(screen.getByLabelText('Columns'),{target:{value:'7'}});fireEvent.submit(screen.getByRole('dialog'));expect(onApply).not.toHaveBeenCalled();expect(screen.getByRole('alert').textContent).toMatch(/1–4/);});
 

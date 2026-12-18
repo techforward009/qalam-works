@@ -36,10 +36,23 @@ const MARGIN_PRESETS: Record<Exclude<MarginPresetId, "custom">, PageMarginsMm> =
 
 export const MARGIN_MIN_MM = 5;
 export const MARGIN_MAX_MM = 50;
+/** InPage 2009 new-document default margin (0.5 inch = 12.7 mm) for Left, Right, Top, Bottom. */
+export const INPAGE_DEFAULT_MARGIN_MM = 12.7;
+/** InPage internal layout unit precision (1/2000 pt, matching utils/inpage/parseInPage.ts). */
+export const INPAGE_UNITS_PER_PT = 2000;
 
 export function mmToTwips(mm: number): number {
   // 1 inch = 25.4 mm = 1440 twips
   return Math.round((mm / 25.4) * 1440);
+}
+
+export function mmToInPageUnits(mm: number): number {
+  // 1 inch = 25.4 mm = 72 pt; 1 pt = 2000 InPage units
+  return Math.round(((mm * 72) / 25.4) * INPAGE_UNITS_PER_PT);
+}
+
+export function inPageUnitsToMm(units: number): number {
+  return (units / INPAGE_UNITS_PER_PT) * (25.4 / 72);
 }
 
 export function ptToHalfPoints(pt: number): number {

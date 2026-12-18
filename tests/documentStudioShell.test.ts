@@ -288,7 +288,7 @@ describe("document menus", () => {
   it("keeps Page actions wired while future items are non-dispatchable", () => {
     const insert = DOCUMENT_MENU_BAR.find((m) => m.id === "insert");
     expect(collectMenuActionIds(insert?.items ?? [])).toEqual([
-      "insert.pageBreak", "insert.image", "insert.table", "insert.splitTable",
+      "insert.pageBreak", "insert.pageNumber", "insert.image", "insert.table", "insert.splitTable",
       "insert.sectionBreakNextPage", "insert.sectionBreakContinuous",
     ]);
   });

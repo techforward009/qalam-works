@@ -82,11 +82,31 @@ async function singleLineDomMetrics(textarea: Locator) {
   });
 }
 
+const LEGACY_TIPTAP_DRAFT = JSON.stringify({
+  type: 'doc',
+  content: [{ type: 'paragraph' }],
+});
+
+async function seedLegacyTipTapLaunch(page: Page) {
+  await page.addInitScript((draft) => {
+    try {
+      localStorage.setItem('qalam-site-language', 'en');
+      if (!localStorage.getItem('qalam-document-studio-library-migration-v1')) {
+        localStorage.setItem('qalam-document-studio-draft', draft);
+      }
+    } catch {
+      // Ignore non-http opaque origins before navigation.
+    }
+  }, LEGACY_TIPTAP_DRAFT);
+}
+
 test('creates a single-line title box beside an independently styled multiline box', async ({ page }) => {
-  await page.addInitScript(() => localStorage.setItem('qalam-site-language', 'en'));
+  // Clicks .ProseMirror directly to verify TipTap story isolation alongside floating frames.
+  await seedLegacyTipTapLaunch(page);
   await page.goto('/tools/document-studio');
   await expect(story(page)).toBeEditable({ timeout: 15000 });
   await expect.poll(() => page.evaluate(() => localStorage.getItem('qalam-document-studio-active-document-v1'))).not.toBeNull();
+  await expect(page.locator('[data-studio-master-default-writing-frame="true"]')).toHaveCount(0);
   const typography = { ...defaultDocumentSettings().typography, defaultRtlFontId: 'mehr-nastaliq-web' };
   await page.evaluate(typography => {
     const id = localStorage.getItem('qalam-document-studio-active-document-v1')!;
@@ -217,7 +237,7 @@ test('a horizontal single-line drag is one line tall and a multiline drag keeps 
   await page.locator('[data-studio-tool-button="textbox"]').click();
   const mx = bounds.x + 30 * pxPerMm, my = bounds.y + 140 * pxPerMm;
   await page.mouse.move(mx, my); await page.mouse.down(); await page.mouse.move(mx + 80 * pxPerMm, my + 20 * pxPerMm, { steps: 4 }); await page.mouse.up();
-  const multiline = page.getByRole('textbox', { name: 'Text box', exact: true });
+  const multiline = page.locator('[data-studio-objects]').getByRole('textbox', { name: 'Text box', exact: true });
   await expect(multiline).toBeVisible();
   const multiHeight = (await storedFrames(page)).find(frame => !frame.singleLine)?.hMm ?? 0;
   expect(multiHeight).toBeGreaterThan(18);
@@ -462,11 +482,13 @@ test('recalculates single-line height on horizontal resize, font family, font si
 
 test('QPG round-trip and Editor/Print/Server PDF parity preserve single-line width and wrapped height', async ({ page }, info) => {
   test.setTimeout(120000);
-  await page.addInitScript(() => localStorage.setItem('qalam-site-language', 'en'));
+  // Verifies backward-compatible QPG v1 serialization and round-trip without Master Page objects.
+  await seedLegacyTipTapLaunch(page);
   await page.goto('/tools/document-studio');
   await expect(story(page)).toBeEditable({ timeout: 25000 });
   await expect(story(page)).toHaveAttribute('data-studio-font-layout', 'ready', { timeout: 30000 });
   await expect.poll(() => page.evaluate(() => localStorage.getItem('qalam-document-studio-active-document-v1'))).not.toBeNull();
+  await expect(page.locator('[data-studio-master-default-writing-frame="true"]')).toHaveCount(0);
 
   const typography = { ...defaultDocumentSettings().typography, defaultRtlFontId: 'mehr-nastaliq-web' as const };
   await page.evaluate(({ typography, urduText, mixedText }) => {

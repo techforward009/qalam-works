@@ -30,11 +30,12 @@ function alignSelectedFrames(root: HTMLDivElement, selectedIds: readonly string[
 
 /** Read final transformed coordinates after zoom and the page-start paint pass.
  * If a selection is taller/wider than the viewport, retain its active end. */
-export function useStudioZoomVisibility(editor:Editor|null,scale:number,scroller:RefObject<HTMLDivElement|null>,revision="",selectedFrameIds:readonly string[]=[]){
+export function useStudioZoomVisibility(editor:Editor|null,scale:number,scroller:RefObject<HTMLDivElement|null>,revision="",selectedFrameIds:readonly string[]=[],disabled=false){
  const previous=useRef(revision==="facing"?"":`${scale}:${revision}`),previousView=useRef(revision);
  const selectedRef=useRef(selectedFrameIds);
  selectedRef.current=selectedFrameIds;
  useLayoutEffect(()=>{
+  if(disabled){previous.current=`${scale}:${revision}`;previousView.current=revision;return;}
   const oldView=previousView.current,changedView=oldView!==revision;previousView.current=revision;
   const next=`${scale}:${revision}`;if(previous.current===next)return;previous.current=next;
   if(changedView&&oldView!=="pageless"&&revision!=="pageless"&&revision!=="facing")return; // The page-anchor hook owns switches between paper views, including Arrow mode.
@@ -65,5 +66,5 @@ export function useStudioZoomVisibility(editor:Editor|null,scale:number,scroller
    if(box.left<left+inset)root.scrollLeft+=box.left-left-inset;else if(box.right>right-inset)root.scrollLeft+=box.right-right+inset;
   });};follow(3);
   return()=>{cancelled=true;cancelAnimationFrame(frame);};
- },[editor,scale,scroller,revision]);
+ },[editor,scale,scroller,revision,disabled]);
 }

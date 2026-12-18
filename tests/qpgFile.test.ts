@@ -1,5 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
 import { defaultDocumentSettings } from "../app/tools/document-studio/utils/documentSettings";
+import { createEmptyMasterPages, deleteMasterSide, PAGE_NUMBER_TOKEN } from "../app/tools/document-studio/utils/masterPages";
+import { createEmptyMasterStories, updateMasterBoxStoryText } from "../app/tools/document-studio/utils/linkedStories";
+import { createEmptyPageOverrides, unlockMasterObjectOnPage } from "../app/tools/document-studio/utils/pageStacking";
 import { serializeQpg, deserializeQpg, shareOrDownloadQpg, QPG_FILE_ACCEPT } from "../app/tools/document-studio/utils/qpgFile";
 import type { QpgDocument } from "../app/tools/document-studio/utils/qpgFile";
 
@@ -56,7 +59,7 @@ describe("Qalam Page portable files", () => {
     expect(restored.frames[0]).toMatchObject({ singleLine: true, textColor: "#B91C1C", textAlign: "center", typography: { bodyFontSizePt: 24 } });
     expect(restored.frames[0]).not.toHaveProperty("unrecognized");
   });
-  it.each(['{', '{"format":"wrong","version":1}', '{"format":"qalam-page","version":2}'])("rejects damaged, foreign and future documents without changing the current document", value => {
+  it.each(['{', '{"format":"wrong","version":1}', '{"format":"qalam-page","version":3}'])("rejects damaged, foreign and future documents without changing the current document", value => {
     const current = example();
     const before = structuredClone(current);
     expect(() => deserializeQpg(value)).toThrow();
@@ -82,5 +85,26 @@ describe("Qalam Page portable files", () => {
     expect(download).not.toHaveBeenCalled();
     await shareOrDownloadQpg(file, { canShare: () => false, share }, download);
     expect(download).toHaveBeenCalledWith(file);
+  });
+  it("writes QPG version 2 and round-trips Master Pages, dynamic page numbers, shared Multi-Line stories, deleted sides, and overrides", () => {
+    const doc = example();
+    doc.documentSettings.page.doubleSided = true;
+    const mp = createEmptyMasterPages(true, "rtl");
+    mp.left.frames.push(
+      { id: "ml-hdr", kind: "text", page: 1, xMm: 12.7, yMm: 4, wMm: 100, hMm: 7, flip: false, text: "رسالہ قلم", singleLine: true, dir: "rtl" },
+      { id: "ml-pg", kind: "text", page: 1, xMm: 140, yMm: 4, wMm: 30, hMm: 7, flip: false, text: PAGE_NUMBER_TOKEN, singleLine: true, dir: "rtl" },
+      { id: "ml-tr", kind: "text", page: 1, xMm: 12.7, yMm: 60, wMm: 150, hMm: 30, flip: false, text: "", dir: "rtl" },
+    );
+    const { masterPages } = deleteMasterSide(mp, "right");
+    const masterStories = updateMasterBoxStoryText(createEmptyMasterStories(), "ml-tr", "مشترکہ اردو ترجمہ", "rtl");
+    const pageOverrides = unlockMasterObjectOnPage(createEmptyPageOverrides(), 3, "ml-tr");
+
+    const v2Doc: QpgDocument = { ...doc, masterPages, masterStories, pageOverrides };
+    const serialized = serializeQpg(v2Doc);
+    expect(serialized).toContain('"version":2');
+    const restored = deserializeQpg(serialized);
+    expect(restored.masterPages).toEqual(masterPages);
+    expect(restored.masterStories).toEqual(masterStories);
+    expect(restored.pageOverrides).toEqual(pageOverrides);
   });
 });

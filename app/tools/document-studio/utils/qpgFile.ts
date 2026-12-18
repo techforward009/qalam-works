@@ -6,11 +6,16 @@ import { isParagraphAlignList } from "./paragraphAlign";
 import { normalizeSafeHex } from "./studioColors";
 import { isValidBorderPattern } from "./borderPatterns";
 import { validRunAroundComposition, validRunAroundFields } from "./runAround";
+import { hasAnyMasterPageData, validateMasterPages, type DocumentMasterPages } from "./masterPages";
+import { hasAnyMasterStories, validateDocumentMasterStories, type DocumentMasterStories } from "./linkedStories";
+import { hasAnyPageOverrides, validatePageOverrides, type DocumentPageOverrides } from "./pageStacking";
+import { isValidFrameTextRuns } from "./singleLineRuns";
 
 export const QPG_FILE_ACCEPT = ".qpg,.inp,.txt,.docx";
 export const QPG_MIME_TYPE = "application/octet-stream";
 export const QPG_FORMAT = "qalam-page";
 export const QPG_VERSION = 1;
+export const QPG_LATEST_VERSION = 2;
 
 export interface QpgDocument {
   title: string;
@@ -20,9 +25,15 @@ export interface QpgDocument {
   minimumPages: number;
   columns: { count: number; gutterMm: number };
   viewMode: DocumentViewMode;
+  /** Present in QPG Version 2 documents using Master Pages. */
+  masterPages?: DocumentMasterPages;
+  /** Present in QPG Version 2 documents with Master Multi-Line or linked stories. */
+  masterStories?: DocumentMasterStories;
+  /** Present in QPG Version 2 documents with per-page Master overrides / Z-order. */
+  pageOverrides?: DocumentPageOverrides;
 }
 
-export type QpgFile = QpgDocument & { format: typeof QPG_FORMAT; version: typeof QPG_VERSION };
+export type QpgFile = QpgDocument & { format: typeof QPG_FORMAT; version: 1 | 2 };
 
 function isObject(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -36,14 +47,40 @@ function validateEmbeddedImages(node: DocNode): void {
   node.content?.forEach(validateEmbeddedImages);
 }
 
+export function requiresQpgV2(document: QpgDocument): boolean {
+  return (
+    hasAnyMasterPageData(document.masterPages) ||
+    hasAnyMasterStories(document.masterStories) ||
+    hasAnyPageOverrides(document.pageOverrides)
+  );
+}
+
 /** Do not normalize TipTap JSON: unknown attributes and future frame links are preserved. */
 export function serializeQpg(document: QpgDocument): string {
   validateQpgDocument(document);
   validateEmbeddedImages(document.content);
-  return JSON.stringify({ format: QPG_FORMAT, version: QPG_VERSION, ...document, frames: document.frames.map(copyQpgFrame) });
+  const v2 = requiresQpgV2(document);
+  const version: 1 | 2 = v2 ? QPG_LATEST_VERSION : QPG_VERSION;
+  const payload: Record<string, unknown> = {
+    format: QPG_FORMAT,
+    version,
+    title: document.title,
+    content: document.content,
+    documentSettings: document.documentSettings,
+    frames: document.frames.map(copyQpgFrame),
+    minimumPages: document.minimumPages,
+    columns: document.columns,
+    viewMode: document.viewMode,
+  };
+  if (v2) {
+    if (document.masterPages) payload.masterPages = document.masterPages;
+    if (document.masterStories) payload.masterStories = document.masterStories;
+    if (document.pageOverrides) payload.pageOverrides = document.pageOverrides;
+  }
+  return JSON.stringify(payload);
 }
 
-const QPG_FRAME_KEYS = ["id", "kind", "page", "xMm", "yMm", "wMm", "hMm", "flip", "text", "typography", "textColor", "textAlign", "paragraphAligns", "singleLine", "imageSrc", "imageName", "imageNaturalW", "imageNaturalH", "imageXMm", "imageYMm", "imageWMm", "imageHMm", "locked", "dontPrint", "template", "roundnessMm", "angle1Deg", "angle2Deg", "borderPosition", "borderColor", "borderWidthMm", "borderPattern", "backgroundColor", "backgroundHatch", "runAround", "runAroundSide", "ignoreTextWrap", "runAroundLeftMm", "runAroundRightMm", "runAroundTopMm", "runAroundBottomMm"] as const;
+const QPG_FRAME_KEYS = ["id", "kind", "page", "xMm", "yMm", "wMm", "hMm", "flip", "text", "textRuns", "typography", "textColor", "textAlign", "paragraphAligns", "singleLine", "imageSrc", "imageName", "imageNaturalW", "imageNaturalH", "imageXMm", "imageYMm", "imageWMm", "imageHMm", "locked", "dontPrint", "template", "roundnessMm", "angle1Deg", "angle2Deg", "borderPosition", "borderColor", "borderWidthMm", "borderPattern", "backgroundColor", "backgroundHatch", "runAround", "runAroundSide", "ignoreTextWrap", "runAroundLeftMm", "runAroundRightMm", "runAroundTopMm", "runAroundBottomMm"] as const;
 function copyQpgFrame(frame: StudioFrame): StudioFrame {
   return Object.fromEntries(QPG_FRAME_KEYS.flatMap(key => frame[key] === undefined ? [] : [[key, frame[key]]])) as unknown as StudioFrame;
 }
@@ -53,6 +90,7 @@ function validateQpgDocument(value: unknown): asserts value is QpgDocument {
     !isObject(value.content) || value.content.type !== "doc" || !Array.isArray(value.content.content) ||
     !isObject(value.documentSettings) || value.documentSettings.version !== 1 ||
     !isObject(value.documentSettings.page) || !isObject(value.documentSettings.typography) ||
+    (value.documentSettings.preferences !== undefined && !isObject(value.documentSettings.preferences)) ||
     !validRunAroundComposition(value.documentSettings.runAround) ||
     !Array.isArray(value.frames) ||
     !value.frames.every(frame => isObject(frame) && typeof frame.id === "string" &&
@@ -83,6 +121,7 @@ function validateQpgDocument(value: unknown): asserts value is QpgDocument {
       (frame.textColor === undefined || normalizeSafeHex(frame.textColor) !== null) &&
       (frame.textAlign === undefined || ["left", "center", "right", "justify", "justify-all"].includes(String(frame.textAlign))) &&
       (frame.paragraphAligns === undefined || isParagraphAlignList(frame.paragraphAligns)) &&
+      (frame.textRuns === undefined || isValidFrameTextRuns(frame.textRuns)) &&
       (frame.singleLine === undefined || typeof frame.singleLine === "boolean") &&
       (frame.backgroundHatch === undefined || frame.backgroundHatch === "none")) ||
     !Number.isInteger(value.minimumPages) || (value.minimumPages as number) < 1 ||
@@ -91,6 +130,10 @@ function validateQpgDocument(value: unknown): asserts value is QpgDocument {
     typeof value.columns.gutterMm !== "number" || !Number.isFinite(value.columns.gutterMm) ||
     !["pages", "facing", "pageless"].includes(String(value.viewMode))
   ) throw new Error("یہ Qalam Page فائل نامکمل یا خراب ہے۔ موجودہ دستاویز محفوظ ہے۔");
+
+  if (value.masterPages !== undefined) validateMasterPages(value.masterPages);
+  if (value.masterStories !== undefined) validateDocumentMasterStories(value.masterStories);
+  if (value.pageOverrides !== undefined) validatePageOverrides(value.pageOverrides);
 }
 
 export function deserializeQpg(json: string): QpgDocument {
@@ -101,9 +144,9 @@ export function deserializeQpg(json: string): QpgDocument {
     throw new Error("یہ Qalam Page کی درست فائل نہیں ہے۔ موجودہ دستاویز محفوظ ہے۔");
   if (typeof parsed.version !== "number" || !Number.isInteger(parsed.version))
     throw new Error("فائل کا ورژن درست نہیں ہے۔ موجودہ دستاویز محفوظ ہے۔");
-  if (parsed.version > QPG_VERSION)
+  if (parsed.version > QPG_LATEST_VERSION)
     throw new Error("یہ Qalam Page کے نئے ورژن کی فائل ہے۔ براہِ کرم پروگرام تازہ کریں۔ موجودہ دستاویز محفوظ ہے۔");
-  if (parsed.version !== QPG_VERSION)
+  if (parsed.version !== QPG_VERSION && parsed.version !== QPG_LATEST_VERSION)
     throw new Error("یہ Qalam Page فائل کا پرانا غیر معاون ورژن ہے۔ موجودہ دستاویز محفوظ ہے۔");
   validateQpgDocument(parsed);
   validateEmbeddedImages(parsed.content);

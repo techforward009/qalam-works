@@ -772,12 +772,15 @@ function SizeField({ editor, value }: { editor: Editor; value: string }) {
       document.removeEventListener("mousedown", onPointer);
     };
   }, [message]);
-  const commit = (raw: string, fromBlur = false) => {
+  const commit = (raw: string, fromBlur = false, force = false) => {
     if (fromBlur && !dirtyRef.current) {
       setText(value);
       return;
     }
-    if (!dirtyRef.current && raw.trim() === value) return;
+    if (!force && !dirtyRef.current && raw.trim() === value) {
+      setOpen(false);
+      return;
+    }
     const parsed = parseToolbarFontSize(raw);
     if (!parsed.ok) {
       showError(parsed.message);
@@ -794,11 +797,11 @@ function SizeField({ editor, value }: { editor: Editor; value: string }) {
   return <SunkenBox geom="size" x={430} w={80} h={20}>
     <span ref={anchorRef} style={{ position: "absolute", inset: 0 }}>
     <input ref={inputRef} id="studio-font-size" data-studio-font-size="true" aria-label="Size" title="Font size" value={text} onChange={(event) => { dirtyRef.current = true; setText(event.target.value); }} onFocus={clearError} onKeyDown={(event) => { if (event.key === "Enter") { event.preventDefault(); commit(event.currentTarget.value); } if (event.key === "Escape") { dirtyRef.current = false; setText(value); clearError(); setOpen(false); } }} onBlur={(event) => { const alreadyShowing = messageRef.current !== ""; commit(event.currentTarget.value, true); if (alreadyShowing) clearError(); refocusRibbon(event); }} style={COMBO_TEXT} />
-    <button type="button" tabIndex={-1} aria-label="Size presets" onMouseDown={(event) => event.preventDefault()} onClick={() => setOpen((next) => !next)} style={{ position: "absolute", right: 2, top: 2, width: 16, height: 16, padding: 0, border: 0, background: "transparent", zIndex: 3 }} />
+    <button type="button" tabIndex={-1} aria-label="Size presets" data-studio-font-size-trigger="true" onMouseDown={(event) => event.preventDefault()} onClick={() => setOpen((next) => !next)} style={{ position: "absolute", right: 2, top: 2, width: 16, height: 16, padding: 0, border: 0, background: "transparent", zIndex: 3 }} />
     <ComboArrow />
     {open ? <StudioList anchor={anchorRef.current} onClose={() => setOpen(false)}>
       <div role="listbox" aria-label="Size" data-studio-size-list="true" style={{ background: "#fff", border: "1px solid #808080", width: 72 }}>
-        {TOOLBAR_FONT_SIZE_PRESETS.map((pt) => <button key={pt} type="button" role="option" onMouseDown={(event) => event.preventDefault()} onClick={() => commit(`${pt}pt`)} style={{ display: "block", width: "100%", textAlign: "left", background: "transparent", border: 0, fontSize: 11, padding: "2px 4px", color: "#000" }}>{pt}pt</button>)}
+        {TOOLBAR_FONT_SIZE_PRESETS.map((pt) => <button key={pt} type="button" role="option" onMouseDown={(event) => event.preventDefault()} onClick={() => commit(`${pt}pt`, false, true)} style={{ display: "block", width: "100%", textAlign: "left", background: "transparent", border: 0, fontSize: 11, padding: "2px 4px", color: "#000" }}>{pt}pt</button>)}
       </div>
     </StudioList> : null}
     {message ? <StudioList anchor={anchorRef.current} passthrough>
@@ -1221,12 +1224,37 @@ export default function DocumentToolbar({
       frameLineHeightOverride = { lineHeight: null, mixedLineHeight: false };
     }
   }
+  const frameFontRaw = frameInput?.dataset.studioFrameFontFamily;
+  const frameSizeRaw = frameInput?.dataset.studioFrameFontSizePt;
+  const frameColorRaw = frameInput?.dataset.studioFrameTextColor;
+  const frameBoldRaw = frameInput?.dataset.studioFrameBold;
+  const frameItalicRaw = frameInput?.dataset.studioFrameItalic;
+  const frameUnderlineRaw = frameInput?.dataset.studioFrameUnderline;
+  const frameFontMixed = frameFontRaw === "__mixed__";
+  const frameSizeMixed = frameSizeRaw === "__mixed__";
+  const frameColorMixed = frameColorRaw === "__mixed__";
+  const frameSizeParsed = !frameSizeMixed && frameSizeRaw ? Number(frameSizeRaw) : NaN;
   const ui = storedUi && frameTarget?.owner === "frame"
     ? {
         ...storedUi,
         textAlign: frameAlign === "mixed" ? null : frameAlign && isFrameAlign(frameAlign) ? frameAlign : "start" as const,
+        ...(frameFontRaw && !frameFontMixed ? { fontFamily: frameFontRaw } : {}),
+        ...(Number.isFinite(frameSizeParsed) && frameSizeParsed > 0 ? { fontSizePt: frameSizeParsed } : {}),
+        ...(frameColorRaw !== undefined && !frameColorMixed ? { color: frameColorRaw || null } : {}),
+        ...(frameBoldRaw !== undefined ? { bold: frameBoldRaw === "true" } : {}),
+        ...(frameItalicRaw !== undefined ? { italic: frameItalicRaw === "true" } : {}),
+        ...(frameUnderlineRaw !== undefined ? { underline: frameUnderlineRaw === "true" } : {}),
         ...(frameLineHeightOverride
-          ? { lineHeight: frameLineHeightOverride.lineHeight, mixed: { ...storedUi.mixed, lineHeight: false } }
+          ? {
+              lineHeight: frameLineHeightOverride.lineHeight,
+              mixed: {
+                ...storedUi.mixed,
+                lineHeight: false,
+                fontFamily: frameFontMixed,
+                fontSize: frameSizeMixed,
+                color: frameColorMixed,
+              },
+            }
           : {}),
       }
     : storedUi;

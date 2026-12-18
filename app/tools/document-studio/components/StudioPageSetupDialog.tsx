@@ -9,6 +9,7 @@ export type StudioPageSetupValues = {
   size: PageSizeId; orientation: PageOrientation; customSizeMm?: CustomPageSizeMm;
   left: number; right: number; top: number; bottom: number;
   columns: number; gutter: number;
+  doubleSided: boolean;
 };
 const papers = [
   {id:'a4',label:'A4 210x297mm',width:210,height:297},
@@ -31,6 +32,7 @@ export default function StudioPageSetupDialog({settings,direction,columns,gutter
   const [orientation,setOrientation]=useState(settings.page.orientation);
   const [width,setWidth]=useState(`${initial.widthMm}mm`),[height,setHeight]=useState(`${initial.heightMm}mm`);
   const [columnCount,setColumnCount]=useState(columns),[gutterMm,setGutterMm]=useState(`${gutter}mm`);
+  const [doubleSided,setDoubleSided]=useState(settings.page.doubleSided===true);
   const margins=settings.page.margins;
   const [marginText,setMarginText]=useState(()=>({left:`${direction==='rtl'?margins.endMm:margins.startMm}mm`,right:`${direction==='rtl'?margins.startMm:margins.endMm}mm`,top:`${margins.topMm}mm`,bottom:`${margins.bottomMm}mm`}));
   const [error,setError]=useState(''),[help,setHelp]=useState(false);
@@ -48,7 +50,7 @@ export default function StudioPageSetupDialog({settings,direction,columns,gutter
     if(!Number.isInteger(columnCount)||columnCount<1||columnCount>4||!Number.isFinite(gap)||gap<0||gap>50){setError('Use 1–4 column guides and a gutter between 0 and 50 mm.');return;}
     const size:PageSizeId=paper==='a4'||paper==='a5'?paper:'a4';
     const customSizeMm=paper==='a4'||paper==='a5'?undefined:orientation==='landscape'?{widthMm:h,heightMm:w}:{widthMm:w,heightMm:h};
-    onApply({size,orientation,customSizeMm,...parsed,columns:columnCount,gutter:gap});
+    onApply({size,orientation,customSizeMm,...parsed,columns:columnCount,gutter:gap,doubleSided});
   };
   const label=(text:string,x:number,y:number,id:string)=><label htmlFor={id} style={{...at(x,y),whiteSpace:'nowrap'}}><u>{text[0]}</u>{text.slice(1)}:</label>;
   return <div data-studio-page-setup-backdrop="true" className="fixed inset-0 z-[125] grid place-items-center bg-black/25 p-2" style={{gridTemplateColumns:'minmax(0,1fr)'}} onPointerDown={e=>e.stopPropagation()}>
@@ -74,7 +76,7 @@ export default function StudioPageSetupDialog({settings,direction,columns,gutter
         <label htmlFor="inpage-spinner-gutter" style={at(4,40)}><u>G</u>utter:</label>
         <ClassicSpinner label="Gutter" box={[4,57,67,20]} value={gutterMm} onChange={setGutterMm} min={0} max={50} step={.01} unit="mm" onBlur={()=>{const n=millimetres(gutterMm);if(Number.isFinite(n))setGutterMm(`${n}mm`);}}/>
       </ClassicGroup>
-      <div style={at(249,129)}><label style={{display:'flex',gap:3,alignItems:'center',color:'#aaa',whiteSpace:'nowrap'}}><input type="checkbox" aria-label="Double Sided" aria-disabled="true" disabled checked={false} readOnly/>Double Sided</label></div>
+      <div style={at(249,129)}><label style={{display:'flex',gap:3,alignItems:'center',color:'#000',whiteSpace:'nowrap'}}><input type="checkbox" aria-label="Double Sided" checked={doubleSided} onChange={e=>setDoubleSided(e.target.checked)}/>Double Sided</label></div>
       <div style={at(249,146)}><label style={{display:'flex',gap:3,alignItems:'center',color:'#aaa',whiteSpace:'nowrap'}}><input type="checkbox" aria-label="Facing Pages" aria-disabled="true" disabled checked={false} readOnly/>Facing Pages</label></div>
       <button type="submit" style={{...classicButton,...at(320,36,60,23)}}>OK</button><button type="button" style={{...classicButton,...at(320,62,60,23)}} onClick={onClose}>Cancel</button><button type="button" style={{...classicButton,...at(320,88,60,23)}} onClick={()=>setHelp(v=>!v)}>Help</button>
       {error?<div role="alert" style={{position:'absolute',left:4,right:4,top:'100%',marginTop:4,background:'#ffffdf',border:'1px solid #a00',padding:3,zIndex:3}}>{error}</div>:null}

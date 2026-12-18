@@ -35,18 +35,29 @@ export type PictureContextRequest = {
   mode: PictureContextToolMode;
 };
 
+export type ExtraPictureContextItem = {
+  id: string;
+  label: string;
+  disabled?: boolean;
+  separatorBefore?: boolean;
+};
+
 export function StudioPictureContextMenu({
   toolMode,
   disabledIds,
   getDisabledIds,
+  getExtraItems,
   onZoom,
   onAction,
+  onExtraAction,
 }: {
   toolMode: PictureContextToolMode;
   disabledIds?: ReadonlySet<PictureContextItemId>;
   getDisabledIds?: (mode: PictureContextToolMode, frameId: string) => ReadonlySet<PictureContextItemId>;
+  getExtraItems?: (mode: PictureContextToolMode, frameId: string) => ReadonlyArray<ExtraPictureContextItem>;
   onZoom: (zoom: DocumentZoom) => void;
   onAction: (id: Exclude<PictureContextItemId, "zoom">, frameId: string, mode: PictureContextToolMode) => void;
+  onExtraAction?: (id: string, frameId: string, mode: PictureContextToolMode) => void;
 }) {
   const [menu, setMenu] = useState<PictureContextRequest | null>(null);
   const [zoomOpen, setZoomOpen] = useState(false);
@@ -152,6 +163,7 @@ export function StudioPictureContextMenu({
   if (!menu) return null;
 
   const items = pictureContextItems(menu.mode);
+  const extraItems = getExtraItems ? getExtraItems(menu.mode, menu.id) : [];
 
   return createPortal(
     <>
@@ -255,6 +267,29 @@ export function StudioPictureContextMenu({
             </div>
           );
         })}
+        {extraItems.map((extra) => (
+          <div key={`extra-${extra.id}`}>
+            {extra.separatorBefore ? <div role="separator" className={INPAGE_MENU_SEPARATOR_CLASS} /> : null}
+            <button
+              type="button"
+              role="menuitem"
+              data-picture-menu-extra={extra.id}
+              disabled={extra.disabled}
+              aria-disabled={extra.disabled || undefined}
+              style={{ ...itemStyle, color: extra.disabled ? "#808080" : "#000" }}
+              className={`block w-full text-left ${extra.disabled ? "cursor-default" : ""}`}
+              onPointerEnter={() => setZoomOpen(false)}
+              onClick={() => {
+                const targetId = menu.id;
+                const mode = menu.mode;
+                close();
+                onExtraAction?.(extra.id, targetId, mode);
+              }}
+            >
+              {extra.label}
+            </button>
+          </div>
+        ))}
       </div>
       {zoomOpen ? (
         <div

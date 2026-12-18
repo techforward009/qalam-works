@@ -24,9 +24,16 @@ export const RULER_PAGE_GUTTER_PX = 8;
 /** Browser-native spellcheck only. Not a Qalam grammar engine. */
 export const EDITOR_SPELLCHECK_ATTR = "true";
 
-export type DocumentZoom = 50 | 75 | 100 | 125 | 150 | 200 | 300 | "fit-width" | "fit-page";
+export type DocumentZoom = number | "fit-width" | "fit-page";
 export const DOCUMENT_ZOOM_PRESETS = [50, 75, 100, 125, 150, 200, 300] as const;
+export const DOCUMENT_ZOOM_MIN_PERCENT = 10;
+export const DOCUMENT_ZOOM_MAX_PERCENT = 400;
 export const DEFAULT_DOCUMENT_ZOOM: DocumentZoom = 100;
+
+export function clampDocumentZoomPercent(value: number): number {
+  if (!Number.isFinite(value)) return 100;
+  return Math.round(Math.min(DOCUMENT_ZOOM_MAX_PERCENT, Math.max(DOCUMENT_ZOOM_MIN_PERCENT, value)));
+}
 /** Below this width a new document opens at fit-width so the whole page can be reached. */
 export const NARROW_STUDIO_PX = 900;
 
@@ -67,13 +74,19 @@ export function saveDocumentViewMode(mode: DocumentViewMode): void {
 }
 
 export function isDocumentZoom(value: unknown): value is DocumentZoom {
-  return value === "fit-width" || value === "fit-page" || DOCUMENT_ZOOM_PRESETS.includes(value as 50);
+  return (
+    value === "fit-width" ||
+    value === "fit-page" ||
+    (typeof value === "number" && Number.isFinite(value) && value >= DOCUMENT_ZOOM_MIN_PERCENT && value <= DOCUMENT_ZOOM_MAX_PERCENT)
+  );
 }
 
 export function parseStoredZoom(raw: string | null | undefined): DocumentZoom {
   if (raw === "fit-width" || raw === "fit-page") return raw;
   const numeric = Number(raw);
-  if (DOCUMENT_ZOOM_PRESETS.includes(numeric as 50)) return numeric as DocumentZoom;
+  if (Number.isFinite(numeric) && numeric >= DOCUMENT_ZOOM_MIN_PERCENT && numeric <= DOCUMENT_ZOOM_MAX_PERCENT) {
+    return Math.round(numeric);
+  }
   return DEFAULT_DOCUMENT_ZOOM;
 }
 
@@ -158,8 +171,12 @@ export function resolveZoomFactor(
   return zoom / 100;
 }
 
-export function zoomMenuAction(zoom: DocumentZoom): `view.zoom.${50 | 75 | 100 | 125 | 150 | 200 | 300 | "fit-width" | "fit-page"}` {
-  return `view.zoom.${zoom}`;
+export function zoomMenuAction(zoom: DocumentZoom): `view.zoom.${50 | 75 | 100 | 125 | 150 | 200 | 300 | "fit-width" | "fit-page"}` | null {
+  if (zoom === "fit-width" || zoom === "fit-page") return `view.zoom.${zoom}`;
+  if (DOCUMENT_ZOOM_PRESETS.includes(zoom as (typeof DOCUMENT_ZOOM_PRESETS)[number])) {
+    return `view.zoom.${zoom as (typeof DOCUMENT_ZOOM_PRESETS)[number]}`;
+  }
+  return null;
 }
 
 export function zoomFromMenuAction(id: string): DocumentZoom | null {
