@@ -1184,6 +1184,7 @@ export default function DocumentStudioEditor({ fillWindow = false }: { fillWindo
     if (defaultWriting) {
       const target = e.target as HTMLElement;
       if (target.closest("button, a, input, select, textarea, img, [data-resize-container]")) return;
+      if (document.activeElement instanceof HTMLElement && document.activeElement.closest("[data-studio-frame-id]")) return;
       const prevSel = masterStorySelectionByFrameRef.current[defaultWriting.frame.id];
       const len = getMasterBoxStoryText(masterStoriesRef.current, defaultWriting.frame.id).length;
       const offset = prevSel ? Math.min(prevSel.start, len) : len;

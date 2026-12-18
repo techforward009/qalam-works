@@ -8,11 +8,28 @@ const frames = [
   { id: "text-justify", kind: "text", page: 1, xMm: 80, yMm: 68, wMm: 40, hMm: 18, flip: false, text: "خانہ", runAround: true, runAroundLeftMm: 1.2, runAroundRightMm: 0.8, runAroundTopMm: 0.4, runAroundBottomMm: 0.6 },
 ];
 
+const LEGACY_TIPTAP_DRAFT = JSON.stringify({
+  type: "doc",
+  content: [{ type: "paragraph", attrs: { dir: "rtl" }, content: [{ type: "text", text: "ابتدائی عبارت" }] }],
+});
+
 async function open(page: Page) {
-  await page.addInitScript(() => localStorage.setItem("qalam-site-language", "en"));
+  // Seed a genuine legacy TipTap draft so Document Studio opens a TipTap-backed document
+  // for Run Around story testing rather than a new blank Master Writing Frame document.
+  await page.addInitScript((draft) => {
+    try {
+      localStorage.setItem("qalam-site-language", "en");
+      if (!localStorage.getItem("qalam-document-studio-library-migration-v1")) {
+        localStorage.setItem("qalam-document-studio-draft", draft);
+      }
+    } catch {
+      // Ignore non-http opaque origins before navigation.
+    }
+  }, LEGACY_TIPTAP_DRAFT);
   await page.goto("/tools/document-studio");
   await expect(page.locator(".ProseMirror")).toBeEditable({ timeout: 45000 });
   await expect.poll(() => page.evaluate(() => localStorage.getItem("qalam-document-studio-active-document-v1")), { timeout: 20000 }).not.toBeNull();
+  await expect(page.locator('[data-studio-master-default-writing-frame="true"]')).toHaveCount(0);
 }
 
 async function seed(page: Page, align: string, framesToSeed: typeof frames = frames, textValue = line, repeatCount = 24) {

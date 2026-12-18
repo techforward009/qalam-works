@@ -67,9 +67,24 @@ describe.runIf(Boolean(chrome))("PDF text colours", () => {
     const browser = await launch({ executablePath: chrome, args: ["--no-sandbox", "--disable-setuid-sandbox"] });
     const page = await browser.newPage();
     await page.setViewport({ width: 1280, height: 800 });
+    // Seed a genuine legacy TipTap draft so Document Studio opens a TipTap-backed document
+    // rather than a new blank Master Writing Frame document before clicking .ProseMirror.
+    await page.evaluateOnNewDocument((draft) => {
+      try {
+        if (!localStorage.getItem("qalam-document-studio-library-migration-v1")) {
+          localStorage.setItem("qalam-document-studio-draft", draft);
+        }
+      } catch {
+        // Ignore opaque origins such as about:blank before navigation.
+      }
+    }, JSON.stringify({
+      type: "doc",
+      content: [{ type: "paragraph", attrs: { dir: "rtl" }, content: [{ type: "text", text: "ابتدائی عبارت" }] }],
+    }));
     await page.goto(process.env.QALAM_DOCUMENT_STUDIO_URL || "http://127.0.0.1:3000/tools/document-studio", { waitUntil: "domcontentloaded" });
     await page.waitForSelector(".ProseMirror");
     await page.waitForFunction(() => Boolean(localStorage.getItem("qalam-document-studio-active-document-v1")));
+    await page.waitForFunction(() => document.querySelectorAll('[data-studio-master-default-writing-frame="true"]').length === 0);
     // TipTap setContent without focus can leave an empty paragraph on this editor; focus first.
     await page.click(".ProseMirror");
     await page.$eval(".ProseMirror", (element, content) => {

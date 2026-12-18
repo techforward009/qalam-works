@@ -18,11 +18,28 @@ async function selectParagraphText(paragraph:Locator){
   });
 }
 
+const LEGACY_TIPTAP_DRAFT = JSON.stringify({
+  type: "doc",
+  content: [{ type: "paragraph" }],
+});
+
 async function insertUrduTable(page:Page) {
-  await page.addInitScript(()=>localStorage.setItem("qalam-site-language","en"));
+  // All tests in this suite verify TipTap .ProseMirror RTL Urdu table cells via Insert -> Table.
+  await page.addInitScript((draft) => {
+    try {
+      localStorage.setItem("qalam-site-language", "en");
+      if (!localStorage.getItem("qalam-document-studio-library-migration-v1")) {
+        localStorage.setItem("qalam-document-studio-draft", draft);
+      }
+    } catch {
+      // Ignore non-http opaque origins before navigation.
+    }
+  }, LEGACY_TIPTAP_DRAFT);
   await page.goto("/tools/document-studio");
   const editor=page.locator(".ProseMirror");
   await expect(editor).toBeEditable({timeout:30000});
+  await expect.poll(() => page.evaluate(() => localStorage.getItem("qalam-document-studio-active-document-v1")), { timeout: 20000 }).not.toBeNull();
+  await expect(page.locator('[data-studio-master-default-writing-frame="true"]')).toHaveCount(0);
   await editor.click();
   await page.locator('[data-menu-root="format"]').click();
   const alignSubmenu = page.locator('[data-menu-submenu="format.align"]');

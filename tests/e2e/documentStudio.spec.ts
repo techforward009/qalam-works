@@ -7,15 +7,30 @@ const URL = "/tools/document-studio";
 const ENGLISH = "Document Studio browser acceptance text.";
 const URDU = "یہ دستاویز اسٹوڈیو کی براؤزر جانچ ہے۔";
 
-async function openStudio(page: Page, language: "en" | "ur" = "en") {
-  await page.addInitScript((value) => {
-    localStorage.setItem("qalam-site-language", value);
-  }, language);
+const LEGACY_TIPTAP_DRAFT = JSON.stringify({
+  type: "doc",
+  content: [{ type: "paragraph" }],
+});
+
+async function openStudio(page: Page, language: "en" | "ur" = "en", options?: { legacyTipTap?: boolean }) {
+  await page.addInitScript(({ value, legacyTipTap, draft }) => {
+    try {
+      localStorage.setItem("qalam-site-language", value);
+      if (legacyTipTap && !localStorage.getItem("qalam-document-studio-library-migration-v1")) {
+        localStorage.setItem("qalam-document-studio-draft", draft);
+      }
+    } catch {
+      // Ignore non-http opaque origins before navigation.
+    }
+  }, { value: language, legacyTipTap: Boolean(options?.legacyTipTap), draft: LEGACY_TIPTAP_DRAFT });
   await page.goto(URL);
   await expect(page.getByRole("textbox", { name: "Document editor" })).toBeVisible();
   await expect(page.locator(".ProseMirror")).toBeEditable();
   // Wait for the initial saved-document load before any test inserts text.
   await expect.poll(() => page.evaluate(() => localStorage.getItem("qalam-document-studio-active-document-v1"))).not.toBeNull();
+  if (options?.legacyTipTap) {
+    await expect(page.locator('[data-studio-master-default-writing-frame="true"]')).toHaveCount(0);
+  }
 }
 
 /** Enter and typing only apply after the text tool owns the canvas, matching InPage. */
@@ -133,33 +148,37 @@ const WRAP_PARAGRAPH = "The Qalam Works document wraps this paragraph beside the
 test.describe("Document Studio v1 browser smoke", () => {
   test("new documents focus a blinking first-line caret without a page click", async ({ page }) => {
     await openStudio(page);
-    const story=page.locator(".ProseMirror"), caret=page.locator("[data-studio-caret]");
-    await expect(story).toBeFocused();
-    await expect(page.locator('[data-studio-tool-button="text"]')).toHaveAttribute("aria-pressed","true");
+    const masterHost = page.locator('[data-studio-master-default-writing-frame="true"]').first();
+    const masterInput = masterHost.locator('textarea[data-studio-text-frame="true"]');
+    const caret = masterHost.locator("[data-studio-frame-caret]");
+    await expect(masterInput).toBeFocused();
+    await expect(page.locator(".ProseMirror")).not.toBeFocused();
+    await expect(page.locator('[data-studio-tool-button="text"]')).toHaveAttribute("aria-pressed", "true");
     await expect(caret).toBeVisible();
-    await expect(caret).not.toHaveCSS("animation-name","none");
-    await expect(caret).toHaveCSS("animation-duration","1.06s");
+    await expect(caret).not.toHaveCSS("animation-name", "none");
+    await expect(caret).toHaveCSS("animation-duration", "1.06s");
     // New must leave Arrow mode, including when it was explicitly chosen.
     await page.locator('[data-studio-tool-button="select"]').click();
     await expect(caret).toHaveCount(0);
     await page.locator('[data-menu-root="file"]').click();
     await page.locator('[data-menu-action="file.new"]').click();
-    const dialog=page.getByRole("dialog",{name:"New Document",exact:true});
-    await dialog.getByRole("button",{name:"OK",exact:true}).click();
+    const dialog = page.getByRole("dialog", { name: "New Document", exact: true });
+    await dialog.getByRole("button", { name: "OK", exact: true }).click();
     await expect(dialog).toHaveCount(0);
-    await expect(story).toBeFocused();
-    await expect(page.locator('[data-studio-tool-button="text"]')).toHaveAttribute("aria-pressed","true");
+    await expect(masterInput).toBeFocused();
+    await expect(page.locator(".ProseMirror")).not.toBeFocused();
+    await expect(page.locator('[data-studio-tool-button="text"]')).toHaveAttribute("aria-pressed", "true");
     await expect(caret).toBeVisible();
-    await expect(caret).not.toHaveCSS("animation-name","none");
-    await expect.poll(()=>story.evaluate(root=>{
-      const p=root.querySelector("p")!.getBoundingClientRect();
-      const c=document.querySelector("[data-studio-caret]")?.getBoundingClientRect();
-      return c?Math.abs(c.top-p.top):999;
-    })).toBeLessThanOrEqual(2);
+    await expect(caret).not.toHaveCSS("animation-name", "none");
+    await expect.poll(() => masterHost.evaluate((host) => {
+      const box = host.getBoundingClientRect();
+      const c = host.querySelector("[data-studio-frame-caret]")?.getBoundingClientRect();
+      return c ? c.top - box.top : 999;
+    })).toBeLessThanOrEqual(8);
   });
 
   test("blank paragraphs advance the caret onto page two and stay visible", async ({ page }) => {
-    await openStudio(page);
+    await openStudio(page, "en", { legacyTipTap: true });
     const story=page.locator(".ProseMirror");
     await focusStory(page);
     for(let n=0;n<40;n++)await page.keyboard.press("Enter");
@@ -174,7 +193,7 @@ test.describe("Document Studio v1 browser smoke", () => {
   });
 
   test("clicking a lower blank paragraph places the caret on that line", async ({ page }) => {
-    await openStudio(page);
+    await openStudio(page, "en", { legacyTipTap: true });
     const story=page.locator(".ProseMirror");
     await focusStory(page);
     for(let n=0;n<5;n++)await page.keyboard.press("Enter");
@@ -222,7 +241,7 @@ test.describe("Document Studio v1 browser smoke", () => {
   });
 
   test("opens generated InPage text as a new document and offers other stories for copying", async ({ page }) => {
-    await openStudio(page, "ur");
+    await openStudio(page, "ur", { legacyTipTap: true });
     await expect.poll(() => page.evaluate(() => localStorage.getItem("qalam-document-studio-active-document-v1"))).not.toBeNull();
     await replaceEditorContent(page, "Existing document stays saved");
     const previousId = await page.evaluate(() => localStorage.getItem("qalam-document-studio-active-document-v1"));
@@ -252,7 +271,7 @@ test.describe("Document Studio v1 browser smoke", () => {
   for (const pt of [12, 36]) {
     test(`Mehr ${pt}pt Auto uses point line pitch and keeps first ink below the top margin`, async ({ page }) => {
       await page.setViewportSize({ width: 1920, height: 1080 });
-      await openStudio(page, "ur");
+      await openStudio(page, "ur", { legacyTipTap: true });
       const story = await replaceEditorContent(page, "السلام علیکم اللہ وبرکاتہ");
       await page.keyboard.press("Shift+Enter");
       await page.keyboard.type("السلام علیکم اللہ وبرکاتہ");
@@ -281,7 +300,7 @@ test.describe("Document Studio v1 browser smoke", () => {
   }
 
   test("RTL caret follows the DOM selection at styled line ends and grows at 36pt", async ({ page }) => {
-    await openStudio(page, "ur");
+    await openStudio(page, "ur", { legacyTipTap: true });
     const story = await replaceEditorContent(page, "السلام علیکم اللہ وبرکاتہ");
     await page.evaluate(() => document.fonts.ready.then(() => undefined));
     const size = page.locator('[data-studio-font-size]');
@@ -369,7 +388,7 @@ test.describe("Document Studio v1 browser smoke", () => {
   });
 
   test("IBEAM edits the story without drawing a text frame", async ({ page }) => {
-    await openStudio(page, "ur");
+    await openStudio(page, "ur", { legacyTipTap: true });
     const tool = page.locator('[data-studio-tool-button="text"]');
     await tool.click();
     const editor = page.locator(".ProseMirror");
@@ -398,7 +417,7 @@ test.describe("Document Studio v1 browser smoke", () => {
       }] }));
     });
     await page.reload();
-    const input = page.getByRole("textbox", { name: "Text box", exact: true });
+    const input = page.locator('[data-studio-objects]').getByRole("textbox", { name: "Text box", exact: true });
     await expect(input).toHaveValue("Existing box");
     const story = await page.locator(".ProseMirror").innerText();
     const tool = page.locator('[data-studio-tool-button="text"]');
@@ -446,18 +465,19 @@ test.describe("Document Studio v1 browser smoke", () => {
     await expect(textarea).toHaveCSS("border-top-color", "rgb(0, 0, 0)");
     await page.keyboard.type("x");
     await expect(textarea).toHaveValue("Keep this text");
-    await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+    const selectedBox = (await frame.boundingBox())!;
+    await page.mouse.move(selectedBox.x + selectedBox.width / 2, selectedBox.y + selectedBox.height / 2);
     await page.mouse.down();
-    await page.mouse.move(box.x + box.width / 2 + 40, box.y + box.height / 2, { steps: 5 });
+    await page.mouse.move(selectedBox.x + selectedBox.width / 2 + 40, selectedBox.y + selectedBox.height / 2, { steps: 5 });
     await page.mouse.up();
-    await expect.poll(async () => Math.round((await frame.boundingBox())!.x - box.x)).toBe(40);
+    await expect.poll(async () => Math.round((await frame.boundingBox())!.x - selectedBox.x)).toBe(40);
     await expect(textarea).not.toBeFocused();
     await page.keyboard.press("Escape");
     await expect(handles).toHaveCount(0);
   });
 
   test("Select intercepts page clicks without focusing or typing into the story", async ({ page }) => {
-    await openStudio(page, "ur");
+    await openStudio(page, "ur", { legacyTipTap: true });
     const editor = page.locator(".ProseMirror");
     // Set up existing story text without relying on a Select-tool page click.
     await editor.focus();
@@ -491,7 +511,7 @@ test.describe("Document Studio v1 browser smoke", () => {
   test("loads an editable English workspace, formats it, and persists after reload", async ({ page }) => {
     const errors: Error[] = [];
     page.on("pageerror", (error) => errors.push(error));
-    await openStudio(page);
+    await openStudio(page, "en", { legacyTipTap: true });
     const editor = await replaceEditorContent(page, ENGLISH);
 
     await page.keyboard.press("Control+A");
@@ -506,7 +526,7 @@ test.describe("Document Studio v1 browser smoke", () => {
   });
 
   test("keeps Urdu and English paragraphs intact with their paragraph directions", async ({ page }) => {
-    await openStudio(page, "ur");
+    await openStudio(page, "ur", { legacyTipTap: true });
     await page.locator('[data-studio-tool-button="text"]').click();
     const editor = page.locator(".ProseMirror");
     await editor.click();
@@ -526,7 +546,7 @@ test.describe("Document Studio v1 browser smoke", () => {
   });
 
   test("find and replace updates visible document content", async ({ page }) => {
-    await openStudio(page);
+    await openStudio(page, "en", { legacyTipTap: true });
     const editor = await replaceEditorContent(page, "target target");
     await page.keyboard.press("Control+F");
     await page.getByPlaceholder("Find...").fill("target");
@@ -537,7 +557,7 @@ test.describe("Document Studio v1 browser smoke", () => {
   });
 
   test("creates, edits, persists, and exports a multilingual table", async ({ page }) => {
-    await openStudio(page);
+    await openStudio(page, "en", { legacyTipTap: true });
     await page.locator('[data-studio-tool-button="text"]').click();
     await page.locator('[data-menu-root="insert"]').click();
     await page.locator('[data-menu-action="insert.table"]').click();
@@ -585,7 +605,7 @@ test.describe("Document Studio v1 browser smoke", () => {
   });
 
   test("inserts, edits, persists, and exports a local raster image", async ({ page }, testInfo) => {
-    await openStudio(page);
+    await openStudio(page, "en", { legacyTipTap: true });
     const editor = await replaceEditorContent(page, "Text before the image.");
     await insertPicture(page, {
       name: "tiny.png", mimeType: "image/png", buffer: Buffer.from(TINY_PNG_BASE64, "base64"),
@@ -640,7 +660,7 @@ test.describe("Document Studio v1 browser smoke", () => {
   });
 
   test("wraps paragraph text beside left and right images and persists wrap mode", async ({ page }) => {
-    await openStudio(page);
+    await openStudio(page, "en", { legacyTipTap: true });
     await page.locator('[data-studio-tool-button="text"]').click();
     await insertPicture(page, {
       name: "tiny.png", mimeType: "image/png", buffer: Buffer.from(TINY_PNG_BASE64, "base64"),
@@ -691,7 +711,7 @@ test.describe("Document Studio v1 browser smoke", () => {
   });
 
   test("inserts, persists, and exports manual page and section breaks", async ({ page }) => {
-    await openStudio(page);
+    await openStudio(page, "en", { legacyTipTap: true });
     const editor = await replaceEditorContent(page, "Page one text.");
 
     await page.locator('[data-menu-root="insert"]').click();
@@ -750,7 +770,7 @@ test.describe("Document Studio v1 browser smoke", () => {
     expect(await page.waitForEvent("download")).toBeTruthy();
   });
   test("downloads non-empty DOCX and PDF exports", async ({ page }) => {
-    await openStudio(page);
+    await openStudio(page, "en", { legacyTipTap: true });
     await replaceEditorContent(page, "Small deterministic export document.");
     const docx = await downloadAction(page, "file.downloadDocx");
     expect(docx.suggestedFilename()).toMatch(/\.docx$/i);
@@ -776,7 +796,7 @@ test.describe("Document Studio v1 browser smoke", () => {
     test.use({ viewport: { width: 393, height: 851 } });
 
     test("has no horizontal overflow and keeps the editor usable", async ({ page }) => {
-      await openStudio(page);
+      await openStudio(page, "en", { legacyTipTap: true });
       const editor = await replaceEditorContent(page, "Mobile editor smoke test.");
       await expect(editor).toBeVisible();
       const dimensions = await page.evaluate(() => ({ scroll: document.body.scrollWidth, client: document.body.clientWidth }));
